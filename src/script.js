@@ -11663,11 +11663,15 @@ export function initMusicPlayer() {
                             return playlist.find(main => String(main._id || main.id) === songId) || item;
                         })
                         .filter(Boolean);
+                    const selectedTrack = playableDisplayTracks[playableIndex];
+                    const selectedTrackIndex = playlist.findIndex(main => (
+                        getTrackStorageId(main) === getTrackStorageId(selectedTrack)
+                    ));
                     queueName = pl.name || 'GENERAL';
                     resetPlaybackHistory();
                     if (isShuffle) unplayedIndices = buildShuffleQueue();
                     renderQueue();
-                    loadAndPlayTrack(playableIndex, 'regular');
+                    if (selectedTrackIndex !== -1) loadAndPlayTrack(selectedTrackIndex, 'regular');
                 }
             });
             let queueGesture;
