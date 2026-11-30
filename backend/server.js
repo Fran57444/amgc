@@ -161,6 +161,7 @@ const userSchema = new mongoose.Schema({
     currentTime: Number,
     duration: Number,
     isPlaying: Boolean,
+    repeatOne: Boolean,
     resumeAfterTransfer: Boolean,
     resumeSourceOnTransferFailure: Boolean,
     transferId: String,
@@ -5434,7 +5435,7 @@ if (isMainModule) {
       const { action, deviceId, position, songId } = payload && typeof payload === 'object' && !Array.isArray(payload)
         ? payload
         : {};
-      const allowedActions = new Set(['toggle', 'next', 'previous', 'seek', 'shuffle', 'playTrack']);
+      const allowedActions = new Set(['toggle', 'next', 'previous', 'seek', 'shuffle', 'repeat-one', 'playTrack']);
       if (
         !allowedActions.has(action)
         || typeof deviceId !== 'string'

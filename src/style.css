@@ -336,6 +336,7 @@ input, textarea, select {
     justify-content: center; transition: transform 0.1s ease; user-select:none;
 }
 .control-btn img { width: 24px; }
+.repeat-one-icon { display: block; width: 24px; height: 24px; }
 .control-btn:hover { transform: scale(1.1); }
 .control-btn:disabled { cursor: not-allowed; opacity: 0.45; }
 .control-btn.active { background: radial-gradient(ellipse 20px 50% at 50% 40%, rgba(255, 255, 255, 0.25) 0%, rgba(255, 255, 255, 0.05) 40%, transparent 80%); transform: scale(1.1); }

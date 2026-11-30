@@ -133,6 +133,7 @@ const state = {
   selectedSongId: null,
   pendingSongId: null,
   shuffle: false,
+  repeatOne: false,
   activeLyricIndex: -1,
   previousSecretPhrase: '',
   homeLyricAnimationTimeout: null,
@@ -4167,6 +4168,7 @@ function updatePlayerUI() {
     elements.playerToggle.setAttribute('aria-label', remotePlayback.isPlaying === false ? 'Reproducir' : 'Pausar');
     elements.miniToggle.setAttribute('aria-label', remotePlayback.isPlaying === false ? 'Reproducir' : 'Pausar');
     document.getElementById('player-shuffle').setAttribute('aria-pressed', String(remotePlayback.shuffle === true));
+    document.getElementById('player-repeat-one').setAttribute('aria-pressed', String(remotePlayback.repeatOne === true));
     document.getElementById('player-queue-shuffle').setAttribute('aria-pressed', String(remotePlayback.shuffle === true));
     renderPlaybackDevicePicker();
     [
@@ -4179,6 +4181,7 @@ function updatePlayerUI() {
       'mini-seek-backward',
       'mini-seek-forward',
       'player-shuffle',
+      'player-repeat-one',
       'player-queue-shuffle'
     ].forEach(id => {
       const control = document.getElementById(id);
@@ -4227,6 +4230,7 @@ function updatePlayerUI() {
       'player-seek-backward',
       'player-seek-forward',
       'player-shuffle',
+      'player-repeat-one',
       'player-queue-shuffle'
     ].forEach(id => {
       const control = document.getElementById(id);
@@ -4267,6 +4271,7 @@ function updatePlayerUI() {
     'player-seek-backward',
     'player-seek-forward',
     'player-shuffle',
+    'player-repeat-one',
     'player-queue-shuffle'
   ].forEach(id => {
     const control = document.getElementById(id);
@@ -4290,6 +4295,7 @@ function updatePlayerUI() {
   elements.miniToggle.setAttribute('aria-label', elements.audio.paused ? 'Reproducir' : 'Pausar');
   elements.playerToggle.setAttribute('aria-label', elements.audio.paused ? 'Reproducir' : 'Pausar');
   document.getElementById('player-shuffle').setAttribute('aria-pressed', String(state.shuffle));
+  document.getElementById('player-repeat-one').setAttribute('aria-pressed', String(state.repeatOne));
   document.getElementById('player-queue-shuffle').setAttribute('aria-pressed', String(state.shuffle));
   document.documentElement.style.setProperty('--progress', `${elements.audio.duration ? elements.audio.currentTime / elements.audio.duration * 100 : 0}%`);
   updateMiniProgress(currentTime, elements.audio.duration);
@@ -5246,11 +5252,7 @@ function addToUpcomingQueue(song) {
   const isJamHost = state.sharedQueueRole === 'host' && state.sharedQueueJamActive;
   if (
     !isJamHost
-    && (
-      getRemotePlaybackSession()
-      || Array.isArray(state.accountQueuePendingIds)
-      || state.accountQueueSnapshotCached
-    )
+    && getRemotePlaybackSession()
   ) {
     requestAccountQueueAdd(song);
     return;
@@ -6794,6 +6796,7 @@ function createCurrentPlaybackSnapshot(isPlaying = !elements.audio.paused) {
     duration: Number(elements.audio.duration) || Number(song.duration) || 0,
     isPlaying,
     shuffle: state.shuffle,
+    repeatOne: state.repeatOne,
     deviceId: playbackDeviceId,
     deviceType: playbackDeviceType,
     transferId: activePlaybackTransferUserId === String(state.user?._id || '')
@@ -7278,6 +7281,8 @@ function connectRealtime() {
         syncPlaybackStatus(true);
       } else if (command.action === 'shuffle') {
         toggleShuffle();
+      } else if (command.action === 'repeat-one') {
+        toggleRepeatOne(true);
       } else if (command.action === 'playTrack') {
         const queues = [
           state.songs,
@@ -8074,6 +8079,23 @@ function toggleShuffle() {
   void updatePlaybackNotification();
   syncPlaybackStatus(true);
   showToast(state.shuffle ? 'Reproducción aleatoria activada.' : 'Reproducción aleatoria desactivada.');
+}
+
+function toggleRepeatOne(fromRemote = false) {
+  if (!fromRemote && getRemotePlaybackSession()) {
+    void requestRemotePlaybackControl('repeat-one');
+    return;
+  }
+  if (!fromRemote && state.followingUserId) {
+    showToast('No se puede cambiar la repetición mientras sigues otra reproducción.', true);
+    return;
+  }
+  state.repeatOne = !state.repeatOne;
+  elements.audio.loop = state.repeatOne;
+  document.getElementById('player-repeat-one').setAttribute('aria-pressed', String(state.repeatOne));
+  syncPlaybackStatus(true);
+  void updatePlaybackNotification();
+  showToast(state.repeatOne ? 'Repetición de canción activada.' : 'Repetición de canción desactivada.');
 }
 
 function handlePlaybackNotificationAction(action) {
@@ -9056,6 +9078,9 @@ elements.miniNext.addEventListener('click', () => playNext(1));
 elements.miniPrevious.addEventListener('click', () => playNext(-1));
 document.getElementById('player-shuffle').addEventListener('click', () => {
   toggleShuffle();
+});
+document.getElementById('player-repeat-one').addEventListener('click', () => {
+  toggleRepeatOne();
 });
 document.getElementById('player-queue-shuffle').addEventListener('click', () => {
   toggleShuffle();

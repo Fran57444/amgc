@@ -842,6 +842,11 @@ function App() {
                 <button id="btn-shuffle" className="control-btn">
                    <img src="/img/aleatorio.png" draggable="false" className="no-drag" alt="Aleatorio" style={{ opacity: 0.7 }} />
                 </button>
+                <button id="btn-repeat-one" className="control-btn" type="button" aria-label="Repetir canción actual" aria-pressed="false" title="Repetir canción actual">
+                  <svg className="repeat-one-icon" viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M21 7v6h-6M3 17a9 9 0 0 1 15-6.7L21 13" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                </button>
                 <button id="btn-queue" className="control-btn" type="button" aria-label="Abrir cola">
                    =
                    <span id="queue-sync-indicator" className="sync-spinner" hidden role="status" aria-label="Sincronizando cola"></span>

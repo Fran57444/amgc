@@ -631,6 +631,7 @@ export function initMusicPlayer() {
     const playbackDeviceTriggers = [...document.querySelectorAll('[data-playback-device-trigger]')];
     const bottomBarCover = document.getElementById("bottom-bar-cover");
     const btnShuffle = document.getElementById("btn-shuffle");
+    const btnRepeatOne = document.getElementById("btn-repeat-one");
     const btnQueue = document.getElementById("btn-queue");
     const queueContainer = document.getElementById("queue-container");
     const queueList = document.getElementById("queue-list");
@@ -3172,6 +3173,8 @@ export function initMusicPlayer() {
                 }
                 updateTrackDurationLabel(audio.currentTime || 0, Number(audio.duration) || Number(localTrack.duration) || 0);
                 btnShuffle.classList.toggle('active', isShuffle);
+                btnRepeatOne.classList.toggle('active', isRepeatOne);
+                btnRepeatOne.setAttribute('aria-pressed', String(isRepeatOne));
             }
             const playPauseIcon = btnPlayPause.querySelector('img');
             if (playPauseIcon) playPauseIcon.src = audio.paused ? '/img/play.png' : '/img/pause.png';
@@ -3199,6 +3202,8 @@ export function initMusicPlayer() {
         const playPauseIcon = btnPlayPause.querySelector('img');
         if (playPauseIcon) playPauseIcon.src = playback.isPlaying === false ? '/img/play.png' : '/img/pause.png';
         btnShuffle.classList.toggle('active', playback.shuffle === true);
+        btnRepeatOne.classList.toggle('active', playback.repeatOne === true);
+        btnRepeatOne.setAttribute('aria-pressed', String(playback.repeatOne === true));
         updatePlaybackControlLock();
     }
 
@@ -3399,6 +3404,7 @@ export function initMusicPlayer() {
                 : Number(track.duration) || 0,
             isPlaying,
             shuffle: isShuffle,
+            repeatOne: isRepeatOne,
             deviceId: playbackDeviceId,
             deviceType: playbackDeviceType,
             transferId: activePlaybackTransferUserId === String(getStoredUser()?._id || '')
@@ -4274,6 +4280,8 @@ export function initMusicPlayer() {
                 void updateUserStatus(true);
             } else if (command.action === 'shuffle') {
                 btnShuffle.click();
+            } else if (command.action === 'repeat-one') {
+                toggleRepeatOne(true);
             } else if (command.action === 'playTrack') {
                 const trackIndex = playlist.findIndex(track => String(track._id) === String(command.songId));
                 if (trackIndex < 0) {
@@ -6111,6 +6119,7 @@ export function initMusicPlayer() {
     let popupTimeout = null;
     let isQueueOpen = false;
     let isShuffle = false;
+    let isRepeatOne = false;
     let currentVolume = 1;
     let maxVolume = Math.min(10, Math.max(1, Number(localStorage.getItem('maxVolume')) || 2));
     if (inputMaxVolume) inputMaxVolume.value = String(Math.round(maxVolume * 100));
@@ -8139,7 +8148,7 @@ export function initMusicPlayer() {
         const isJamHost = sharedQueueRole === 'host' && sharedQueueJamActive;
         const isSharedQueueFollower = sharedQueueRole === 'follower';
         if (!forceLocal && !isJamHost && !isSharedQueueFollower && !isFollowingPlayback()
-            && (getRemotePlaybackSession() || accountQueueSnapshotCached || accountQueuePendingIds)) {
+            && getRemotePlaybackSession()) {
             requestAccountQueueAdd(queuedTrack._id);
             return true;
         }
@@ -12971,6 +12980,23 @@ export function initMusicPlayer() {
         broadcastPlaybackState(true);
         void updateUserStatus(true);
     });
+    function toggleRepeatOne(fromRemote = false) {
+        if (!fromRemote && getRemotePlaybackSession()) {
+            void requestRemotePlaybackControl('repeat-one');
+            return;
+        }
+        if (!fromRemote && isFollowingPlayback()) {
+            showToast('No se puede cambiar la repetición mientras sigues otra reproducción.', true);
+            return;
+        }
+        isRepeatOne = !isRepeatOne;
+        audio.loop = isRepeatOne;
+        btnRepeatOne.classList.toggle('active', isRepeatOne);
+        btnRepeatOne.setAttribute('aria-pressed', String(isRepeatOne));
+        broadcastPlaybackState(true);
+        void updateUserStatus(true);
+    }
+    btnRepeatOne.addEventListener('click', () => toggleRepeatOne());
     playbackDeviceTriggers.forEach(trigger => {
         trigger.addEventListener('click', event => {
             event.stopPropagation();
