@@ -27,6 +27,8 @@ services:
         sync: false
       - key: YOUTUBE_API_KEY
         sync: false
+      - key: YOUTUBE_DL_HOST
+        value: https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
       - key: INITIAL_ADMIN_USERNAME
         sync: false
       - key: INITIAL_ADMIN_PASSWORD
