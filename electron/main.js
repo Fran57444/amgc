@@ -629,13 +629,11 @@ async function publishDiscordPresenceSnapshot(presence, revision) {
             status_display_type: 2,
             instance: false
         };
-        activity.assets = {
-            small_image: 'amgc_logo',
-            small_text: 'AMGC',
-            ...(largeImageUrl ? { large_image: largeImageUrl } : {}),
-            ...(largeImageUrl && discordImageText ? { large_text: discordImageText } : {})
-        };
         if (largeImageUrl) {
+            activity.assets = {
+                large_image: largeImageUrl,
+                ...(discordImageText ? { large_text: discordImageText } : {})
+            };
             logDiscordArtworkStatus('attached', 'URL HTTPS de portada adjuntada al payload RPC.');
         } else {
             logDiscordArtworkStatus('no-cover', 'No se recibió una URL de portada para esta canción.');
