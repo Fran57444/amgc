@@ -8,12 +8,53 @@ const taskbarControlListener = (_event, action) => {
     taskbarControlCallback?.(action);
 };
 let taskbarControlCallback = null;
+let legacyStorageCallback = null;
+const queuedLegacyStorageMessages = [];
+
+async function handleLegacyStorageMessage(message) {
+    if (!legacyStorageCallback) {
+        queuedLegacyStorageMessages.push(message);
+        return;
+    }
+    let errorMessage = '';
+    try {
+        await legacyStorageCallback(message.payload);
+    } catch (error) {
+        errorMessage = error?.message || 'No se pudo importar un registro de la caché anterior.';
+        console.error('Falló la importación de un registro offline anterior.', error);
+    }
+    await ipcRenderer.invoke('amgc:legacy-storage-ack', message.transferId, errorMessage);
+}
+
+ipcRenderer.on('amgc:legacy-storage-record', (_event, message) => {
+    void handleLegacyStorageMessage(message);
+});
+ipcRenderer.on('amgc:legacy-storage-error', (_event, message) => {
+    if (legacyStorageCallback) {
+        void Promise.resolve(legacyStorageCallback({ type: 'error', message }))
+            .catch(error => console.error('No se pudo mostrar el error de migración offline.', error));
+    }
+});
 
 contextBridge.exposeInMainWorld('amgcDesktop', {
+    isDesktopApp: true,
+    startLegacyStorageMigration: () => ipcRenderer.invoke('amgc:legacy-storage-start'),
+    subscribeLegacyStorageMigration: callback => {
+        legacyStorageCallback = callback;
+        queuedLegacyStorageMessages.splice(0).forEach(message => {
+            void handleLegacyStorageMessage(message);
+        });
+        return () => {
+            if (legacyStorageCallback === callback) legacyStorageCallback = null;
+        };
+    },
     downloadYoutubeAudio: (ytLink, fileName) => ipcRenderer.invoke('amgc:download-youtube', ytLink, fileName),
+    uploadYoutubeSong: payload => ipcRenderer.invoke('amgc:upload-youtube-song', payload),
+    getDeviceName: () => ipcRenderer.invoke('amgc:device-name'),
     setDiscordPresence: presence => ipcRenderer.invoke('amgc:discord-presence', presence),
     getDiscordPresenceStatus: () => ipcRenderer.invoke('amgc:discord-status'),
     getUpdateState: () => ipcRenderer.invoke('amgc:update:get-state'),
+    checkForUpdates: () => ipcRenderer.invoke('amgc:update:check'),
     downloadUpdate: () => ipcRenderer.invoke('amgc:update:download'),
     installUpdate: () => ipcRenderer.invoke('amgc:update:install'),
     subscribeUpdateState: callback => {

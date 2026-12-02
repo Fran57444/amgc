@@ -19,6 +19,8 @@ export function createSongListRenderer({
     canDeleteSuggestions = () => false
 }) {
     let renderToken = 0;
+    let visibleSongLimit = 100;
+    let previousSearchTerm = null;
 
     function syncSongLoadingSpinner(item) {
         const cover = item.querySelector('.song-cover-loading');
@@ -56,11 +58,23 @@ export function createSongListRenderer({
 
     return function renderAllSongs() {
         if (!listElement) return;
+        listElement.classList.add('is-filtering');
+        listElement.setAttribute('aria-busy', 'true');
+        const existingCoversBySongId = new Map(
+            [...listElement.querySelectorAll('.all-songs-item[data-song-id]')].map(item => [
+                item.dataset.songId,
+                item.querySelector('.song-cover-loading img')
+            ]).filter(([, image]) => image)
+        );
         renderToken += 1;
         const activeRenderToken = renderToken;
         const scrollContainer = listElement.parentElement;
         const preservedScrollTop = scrollContainer?.scrollTop ?? 0;
         const searchTerm = searchInput?.value.trim().toLocaleLowerCase() || '';
+        if (searchTerm !== previousSearchTerm) {
+            visibleSongLimit = 100;
+            previousSearchTerm = searchTerm;
+        }
         const matchingPendingSongs = [...getPendingSongs()].reverse()
             .filter(song => !searchTerm
                 || `${song.name || ''} ${song.artist || ''}`.toLocaleLowerCase().includes(searchTerm));
@@ -72,13 +86,14 @@ export function createSongListRenderer({
             ...matchingPendingSongs.map(song => ({ pendingSong: song })),
             ...matchingSongs.map(song => ({ ...song, pendingSong: null }))
         ];
+        const renderedSongLimit = Math.min(visibleSongLimit, matchingEntries.length);
         let songIndex = 0;
         const renderedSongs = document.createDocumentFragment();
 
         const renderSongBatch = () => {
             if (activeRenderToken !== renderToken) return;
             const songsFragment = document.createDocumentFragment();
-            const batchEnd = Math.min(songIndex + 50, matchingEntries.length);
+            const batchEnd = Math.min(songIndex + 50, renderedSongLimit);
 
             for (; songIndex < batchEnd; songIndex += 1) {
                 const { track, index, pendingSong } = matchingEntries[songIndex];
@@ -129,6 +144,18 @@ export function createSongListRenderer({
                     </div>
                     ${createSongContextMenuHtml(index, true)}
                 `;
+                const image = item.querySelector('.song-cover-loading img');
+                const existingImage = existingCoversBySongId.get(item.dataset.songId);
+                if (
+                    image
+                    && existingImage
+                    && image.getAttribute('src') === existingImage.getAttribute('src')
+                ) {
+                    image.replaceWith(existingImage);
+                    item.dataset.coverLoading = String(
+                        !existingImage.complete || existingImage.naturalWidth === 0
+                    );
+                }
                 watchSongCover(item, item.querySelector('.song-cover-loading img'));
                 setupSongMenuListeners(item, index);
                 setupQueueAddSwipe(item, track);
@@ -136,7 +163,7 @@ export function createSongListRenderer({
             }
             renderedSongs.appendChild(songsFragment);
 
-            if (songIndex < matchingEntries.length) {
+            if (songIndex < renderedSongLimit) {
                 requestAnimationFrame(renderSongBatch);
                 return;
             }
@@ -146,6 +173,20 @@ export function createSongListRenderer({
                 emptySongItem.className = 'all-songs-empty';
                 emptySongItem.textContent = 'canción inexistente';
                 renderedSongs.appendChild(emptySongItem);
+            }
+
+            if (matchingEntries.length > renderedSongLimit) {
+                const loadMoreItem = document.createElement('li');
+                loadMoreItem.className = 'all-songs-load-more';
+                const loadMoreButton = document.createElement('button');
+                loadMoreButton.type = 'button';
+                loadMoreButton.textContent = `Mostrar ${Math.min(100, matchingEntries.length - renderedSongLimit)} canciones más`;
+                loadMoreButton.addEventListener('click', () => {
+                    visibleSongLimit += 100;
+                    renderAllSongs();
+                });
+                loadMoreItem.appendChild(loadMoreButton);
+                renderedSongs.appendChild(loadMoreItem);
             }
 
             if (!searchTerm) {
@@ -222,6 +263,8 @@ export function createSongListRenderer({
             }
 
             listElement.replaceChildren(renderedSongs);
+            listElement.classList.remove('is-filtering');
+            listElement.removeAttribute('aria-busy');
             if (scrollContainer) scrollContainer.scrollTop = preservedScrollTop;
         };
 

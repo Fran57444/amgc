@@ -11,6 +11,7 @@ import { google } from 'googleapis';
 import fs from 'fs';
 import axios from 'axios';
 import { createServer } from 'node:http';
+import { hostname as getMachineHostname } from 'node:os';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -21,6 +22,7 @@ import ffmpegPath from 'ffmpeg-static';
 import { Server as SocketIOServer } from 'socket.io';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import { isCurrentAccountQueuePlayRequest } from '../src/playbackQueue.js';
 import {
   createHash,
   createCipheriv,
@@ -161,6 +163,12 @@ const userSchema = new mongoose.Schema({
     currentTime: Number,
     duration: Number,
     isPlaying: Boolean,
+    shuffle: Boolean,
+    queueTitle: String,
+    queuePlaylistId: String,
+    queueIndex: Number,
+    queueKind: String,
+    queueAnchorSongId: String,
     repeatOne: Boolean,
     resumeAfterTransfer: Boolean,
     resumeSourceOnTransferFailure: Boolean,
@@ -1150,6 +1158,8 @@ const messageSchema = new mongoose.Schema({
   readAt: Date,
   timestamp: { type: Date, default: Date.now }
 });
+messageSchema.index({ sender: 1, receiver: 1, timestamp: 1, _id: 1 });
+messageSchema.index({ receiver: 1, sender: 1, timestamp: 1, _id: 1 });
 const Message = mongoose.model('Message', messageSchema);
 let realtimeIo = null;
 const playbackStateByUser = new Map();
@@ -1157,7 +1167,6 @@ const playbackSocketByUser = new Map();
 const playbackTransferTargetByUser = new Map();
 const playbackTransferInProgressByUser = new Map();
 const accountQueueByUser = new Map();
-const accountQueueUpdateSequenceByUser = new Map();
 const accountQueueLoadPromisesByUser = new Map();
 const accountQueueMutationPromisesByUser = new Map();
 const listenTogetherQueueSessions = new Map();
@@ -1249,6 +1258,18 @@ function inferPlaybackDeviceName(userAgent, deviceType) {
     : /Macintosh|Mac OS/i.test(agent) ? 'macOS'
       : /Linux/i.test(agent) ? 'Linux'
         : 'Escritorio';
+}
+
+function getLocalMachinePlaybackDeviceName(socket) {
+  const address = `${socket.handshake.address || ''}`.toLowerCase().replace(/^::ffff:/, '');
+  if (!['127.0.0.1', '::1'].includes(address)) return '';
+  try {
+    const originHostname = new URL(socket.handshake.headers.origin).hostname.toLowerCase();
+    if (!['localhost', '127.0.0.1', '::1', '[::1]'].includes(originHostname)) return '';
+    return normalizePlaybackDeviceName(getMachineHostname());
+  } catch {
+    return '';
+  }
 }
 
 function inferPlaybackDeviceType(deviceType, userAgent) {
@@ -1714,7 +1735,10 @@ app.post('/desktop/yt-download', async (req, res) => {
     }
     const { title, buffer } = await downloadYoutubeAudio(ytLink);
     if (saveLocally !== true) {
-      return res.json({ title, audio: buffer.toString('base64') });
+      res.set('Content-Type', 'audio/mpeg');
+      res.set('X-Amgc-Audio-Title', encodeURIComponent(title));
+      res.set('Content-Length', String(buffer.length));
+      return res.send(buffer);
     }
     const localFile = await saveMp3Locally(
       title,
@@ -2287,6 +2311,22 @@ app.post('/api/users/status', async (req, res) => {
           : '#ff8a00';
         updateData.lastPlayed = {
           ...lastPlayed,
+          queueTitle: typeof lastPlayed.queueTitle === 'string'
+            ? lastPlayed.queueTitle.slice(0, 100)
+            : 'GENERAL',
+          queuePlaylistId: typeof lastPlayed.queuePlaylistId === 'string'
+            ? lastPlayed.queuePlaylistId.slice(0, 128)
+            : '',
+          queueIndex: Number.isInteger(Number(lastPlayed.queueIndex))
+            && Number(lastPlayed.queueIndex) >= 0
+            ? Number(lastPlayed.queueIndex)
+            : 0,
+          queueKind: lastPlayed.queueKind === 'upcoming' ? 'upcoming' : 'source',
+          queueAnchorSongId: typeof lastPlayed.queueAnchorSongId === 'string'
+            ? lastPlayed.queueAnchorSongId.slice(0, 128)
+            : '',
+          shuffle: lastPlayed.shuffle === true,
+          repeatOne: lastPlayed.repeatOne === true,
           cover: normalizeSharedPlaybackCover(lastPlayed.cover)
             || (sameSong ? normalizeSharedPlaybackCover(previousUser?.lastPlayed?.cover) : ''),
           deviceName,
@@ -2768,12 +2808,67 @@ app.get('/api/messages/:userId/:friendId', async (req, res) => {
     if (!chatUser || !(chatUser.friends || []).some(id => String(id) === String(friendId))) {
       return res.status(403).json({ error: 'Solo puedes consultar chats con tus amigos' });
     }
-    const messages = await Message.find({
+    const conversationFilter = {
       $or: [
         { sender: userId, receiver: friendId },
         { sender: friendId, receiver: userId }
       ]
-    }).sort({ timestamp: 1 }).lean();
+    };
+    const paginationRequested = req.query.limit !== undefined
+      || req.query.afterTimestamp !== undefined
+      || req.query.beforeTimestamp !== undefined;
+    let messages;
+    let hasOlder = false;
+    if (!paginationRequested) {
+      messages = await Message.find(conversationFilter).sort({ timestamp: 1, _id: 1 }).lean();
+    } else {
+      const limitInput = req.query.limit === undefined ? 100 : Number(req.query.limit);
+      if (!Number.isInteger(limitInput) || limitInput < 1) {
+        return res.status(400).json({ error: 'El límite de mensajes no es válido.' });
+      }
+      const limit = Math.min(200, limitInput);
+      const afterTimestamp = req.query.afterTimestamp;
+      const afterId = req.query.afterId;
+      const beforeTimestamp = req.query.beforeTimestamp;
+      const beforeId = req.query.beforeId;
+      if (
+        (afterTimestamp !== undefined && beforeTimestamp !== undefined)
+        || ((afterTimestamp === undefined) !== (afterId === undefined))
+        || ((beforeTimestamp === undefined) !== (beforeId === undefined))
+      ) {
+        return res.status(400).json({ error: 'El cursor de mensajes está incompleto.' });
+      }
+      const cursorTimestamp = afterTimestamp ?? beforeTimestamp;
+      const cursorId = afterId ?? beforeId;
+      let cursorFilter = null;
+      if (cursorTimestamp !== undefined) {
+        const timestamp = new Date(String(cursorTimestamp));
+        if (!Number.isFinite(timestamp.getTime()) || !isValidObjectId(String(cursorId))) {
+          return res.status(400).json({ error: 'El cursor de mensajes no es válido.' });
+        }
+        const after = afterTimestamp !== undefined;
+        cursorFilter = {
+          $or: [
+            { timestamp: { [after ? '$gt' : '$lt']: timestamp } },
+            { timestamp, _id: { [after ? '$gt' : '$lt']: String(cursorId) } }
+          ]
+        };
+      }
+      const filter = cursorFilter
+        ? { $and: [conversationFilter, cursorFilter] }
+        : conversationFilter;
+      const isBeforePage = beforeTimestamp !== undefined;
+      const sortOrder = isBeforePage || cursorTimestamp === undefined ? -1 : 1;
+      const page = await Message.find(filter)
+        .sort({ timestamp: sortOrder, _id: sortOrder })
+        .limit(limit + 1)
+        .lean();
+      hasOlder = isBeforePage || cursorTimestamp === undefined
+        ? page.length > limit
+        : false;
+      messages = page.slice(0, limit);
+      if (sortOrder < 0) messages.reverse();
+    }
     const readResult = await Message.updateMany(
       { receiver: userId, sender: friendId, readAt: { $exists: false } },
       { $set: { readAt: new Date() } }
@@ -2781,7 +2876,16 @@ app.get('/api/messages/:userId/:friendId', async (req, res) => {
     if (readResult.modifiedCount) {
       realtimeIo?.to(`user:${friendId}`).emit('messagesRead', { readerId: userId });
     }
-    res.json(messages);
+    if (!paginationRequested) return res.json(messages);
+    const cursorFor = message => message
+      ? { timestamp: message.timestamp, id: String(message._id) }
+      : null;
+    res.json({
+      messages,
+      hasOlder,
+      olderCursor: cursorFor(messages[0]),
+      afterCursor: cursorFor(messages[messages.length - 1])
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -5341,10 +5445,12 @@ if (isMainModule) {
             payload?.deviceType,
             socket.handshake.headers['user-agent']
           );
-          socket.data.playbackDeviceName = inferPlaybackDeviceName(
-            socket.handshake.headers['user-agent'],
-            socket.data.playbackDeviceType
-          );
+          socket.data.playbackDeviceName = normalizePlaybackDeviceName(payload?.deviceName)
+            || getLocalMachinePlaybackDeviceName(socket)
+            || inferPlaybackDeviceName(
+              socket.handshake.headers['user-agent'],
+              socket.data.playbackDeviceType
+            );
           playbackDevices = await registerPlaybackDevice();
           await emitPlaybackDevicesChanged();
         }
@@ -5515,10 +5621,13 @@ if (isMainModule) {
       }
     });
 
-    socket.on('accountQueueSnapshot', async ({ revision, songIds, sourceSongIds, queueName } = {}, acknowledge = () => {}) => {
+    socket.on('accountQueueSnapshot', (payload = {}, acknowledge = () => {}) => {
+      const mutation = runAccountQueueMutation(authenticatedUserId, async () => {
+      const { revision, songIds, sourceSongIds, queueName } = payload;
       const playback = playbackStateByUser.get(authenticatedUserId);
       if (
-        !playback?.deviceId
+        playback?.transferPending === true
+        || !playback?.deviceId
         || playback.deviceId !== socket.data.playbackDeviceId
         || playbackSocketByUser.get(authenticatedUserId) !== socket.id
       ) {
@@ -5538,11 +5647,9 @@ if (isMainModule) {
         acknowledge({ success: false, error: 'La cola compartida contiene canciones no válidas.' });
         return;
       }
-      const updateSequence = (accountQueueUpdateSequenceByUser.get(authenticatedUserId) || 0) + 1;
-      accountQueueUpdateSequenceByUser.set(authenticatedUserId, updateSequence);
       try {
         const previousQueue = await getAccountQueueSnapshot(authenticatedUserId);
-        if (Number.isInteger(revision) && revision < previousQueue.revision) {
+        if (!Number.isInteger(revision) || revision !== previousQueue.revision) {
           socket.emit('accountQueueSnapshot', previousQueue);
           acknowledge({ success: true, stale: true, revision: previousQueue.revision });
           return;
@@ -5560,10 +5667,6 @@ if (isMainModule) {
           .lean()).map(song => String(song._id)));
         if (allSongIds.some(id => !existingSongIds.has(id))) {
           acknowledge({ success: false, error: 'La cola contiene canciones que ya no están disponibles.' });
-          return;
-        }
-        if (accountQueueUpdateSequenceByUser.get(authenticatedUserId) !== updateSequence) {
-          acknowledge({ success: true, stale: true });
           return;
         }
         const queue = {
@@ -5623,13 +5726,18 @@ if (isMainModule) {
         console.error('No se pudo validar la cola de la cuenta.', error);
         acknowledge({ success: false, error: 'No se pudo sincronizar la cola de la cuenta.' });
       }
+      });
+      void mutation.then(result => {
+        if (result?.success === false) acknowledge(result);
+      });
     });
 
-    socket.on('accountQueueAdvance', async ({ revision, count } = {}, acknowledge = () => {}) => {
+    socket.on('accountQueueAdvance', async ({ revision, count = 0, sourceCount = 0 } = {}, acknowledge = () => {}) => {
       const result = await runAccountQueueMutation(authenticatedUserId, async () => {
         const playback = playbackStateByUser.get(authenticatedUserId);
         if (
-          !playback?.deviceId
+          playback?.transferPending === true
+          || !playback?.deviceId
           || playback.deviceId !== socket.data.playbackDeviceId
           || playbackSocketByUser.get(authenticatedUserId) !== socket.id
         ) {
@@ -5642,15 +5750,20 @@ if (isMainModule) {
         }
         if (
           !Number.isInteger(count)
-          || count < 1
+          || count < 0
           || count > queue.songIds.length
+          || !Number.isInteger(sourceCount)
+          || sourceCount < 0
+          || sourceCount > queue.sourceSongIds.length
+          || count + sourceCount < 1
         ) {
           return { success: false, error: 'No se pudo avanzar la cola de la cuenta.' };
         }
         const nextQueue = {
           ...queue,
           revision: queue.revision + 1,
-          songIds: queue.songIds.slice(count)
+          songIds: queue.songIds.slice(count),
+          sourceSongIds: queue.sourceSongIds.slice(sourceCount)
         };
         const revisionFilter = queue.revision === 0
           ? {
@@ -5666,6 +5779,7 @@ if (isMainModule) {
             {
               $set: {
                 accountQueue: nextQueue.songIds,
+                accountQueueSourceSongIds: nextQueue.sourceSongIds,
                 accountQueueRevision: nextQueue.revision
               }
             }
@@ -5708,6 +5822,9 @@ if (isMainModule) {
       const result = await runAccountQueueMutation(authenticatedUserId, async () => {
         const normalizedSongId = String(songId || '');
         const playback = playbackStateByUser.get(authenticatedUserId);
+        if (playback?.transferPending === true) {
+          return { success: false, ownerUnresponsive: true, error: 'La reproducción se está transfiriendo a otro dispositivo.' };
+        }
         const ownerSocket = playback?.deviceId ? getPlaybackOwnerSocket(playback) : null;
         if (!isValidObjectId(normalizedSongId)) {
           return { success: false, error: 'La canción solicitada no es válida.' };
@@ -5723,72 +5840,139 @@ if (isMainModule) {
           if (!(await Song.exists({ _id: normalizedSongId }))) {
             return { success: false, error: 'La canción ya no está disponible.' };
           }
-          return await new Promise(resolve => {
-            ownerSocket.timeout(7000).emit(
-              'accountQueueAddCommand',
-              { songId: normalizedSongId },
-              (deliveryError, response) => resolve(deliveryError
-                ? {
-                  success: false,
-                  ownerUnresponsive: true,
-                  error: 'El dispositivo que reproduce no respondió.'
-                }
-                : response || { success: false, error: 'No se pudo añadir la canción a la cola.' })
-            );
-          });
+          return { forwardTo: ownerSocket, songId: normalizedSongId };
         } catch (error) {
           console.error('No se pudo añadir una canción a la cola de la cuenta.', error);
           return { success: false, error: 'No se pudo añadir la canción a la cola.' };
         }
       });
-      acknowledge(result);
+      if (!result?.forwardTo) {
+        acknowledge(result);
+        return;
+      }
+      result.forwardTo.timeout(7000).emit(
+        'accountQueueAddCommand',
+        { songId: result.songId },
+        (deliveryError, response) => acknowledge(deliveryError
+          ? {
+            success: false,
+            ownerUnresponsive: true,
+            error: 'El dispositivo que reproduce no respondió.'
+          }
+          : response || { success: false, error: 'No se pudo añadir la canción a la cola.' })
+      );
     });
 
-    socket.on('accountQueueUpdateRequest', async ({ songIds } = {}, acknowledge = () => {}) => {
-      const result = await runAccountQueueMutation(authenticatedUserId, async () => {
-        if (
-          !Array.isArray(songIds)
-          || songIds.length > 5000
-          || songIds.some(id => !isValidObjectId(String(id)))
-        ) {
-          return { success: false, error: 'La cola contiene canciones no válidas.' };
+    const normalizeAccountQueueSongIds = async songIds => {
+      if (
+        !Array.isArray(songIds)
+        || songIds.length > 5000
+        || songIds.some(id => !isValidObjectId(String(id)))
+      ) {
+        return { success: false, error: 'La cola contiene canciones no válidas.' };
+      }
+      const normalizedSongIds = songIds.map(id => String(id).toLowerCase());
+      try {
+        const existingSongIds = new Set((await Song.find({ _id: { $in: normalizedSongIds } })
+          .select('_id')
+          .lean()).map(song => String(song._id)));
+        if (normalizedSongIds.some(id => !existingSongIds.has(id))) {
+          return { success: false, error: 'La cola contiene canciones que ya no están disponibles.' };
         }
+      } catch (error) {
+        console.error('No se pudo validar la cola de la cuenta.', error);
+        return { success: false, error: 'No se pudo validar la cola de la cuenta.' };
+      }
+      return { success: true, songIds: normalizedSongIds };
+    };
+
+    const getFreshAccountQueueSnapshot = async () => {
+      const user = await User.findById(authenticatedUserId)
+        .select('accountQueue accountQueueSourceSongIds accountQueueName accountQueueRevision')
+        .lean();
+      const queue = {
+        revision: Math.max(0, Number(user?.accountQueueRevision) || 0),
+        songIds: Array.isArray(user?.accountQueue) ? user.accountQueue.map(String) : [],
+        sourceSongIds: Array.isArray(user?.accountQueueSourceSongIds)
+          ? user.accountQueueSourceSongIds.map(String)
+          : [],
+        queueName: typeof user?.accountQueueName === 'string' && user.accountQueueName.trim()
+          ? user.accountQueueName.trim()
+          : 'GENERAL'
+      };
+      accountQueueByUser.set(authenticatedUserId, queue);
+      return queue;
+    };
+
+    const persistAccountQueueUpdate = async (revision, songIds) => {
+      const validated = await normalizeAccountQueueSongIds(songIds);
+      if (!validated.success) return validated;
+      const playback = playbackStateByUser.get(authenticatedUserId);
+      if (playback?.transferPending === true) {
+        return { success: false, ownerUnresponsive: true, error: 'La reproducción se está transfiriendo a otro dispositivo.' };
+      }
+      if (playback?.deviceId) {
+        const ownerSocket = getPlaybackOwnerSocket(playback);
+        if (!ownerSocket) {
+          return { success: false, ownerDisconnected: true, error: 'El dispositivo que reproduce no está conectado.' };
+        }
+        if (
+          ownerSocket.id !== socket.id
+          || playbackSocketByUser.get(authenticatedUserId) !== socket.id
+        ) {
+          return { success: false, notOwner: true, error: 'Solo el dispositivo que reproduce puede actualizar directamente la cola.' };
+        }
+      }
+      const previousQueue = await getFreshAccountQueueSnapshot();
+      if (!Number.isInteger(revision) || revision !== previousQueue.revision) {
+        io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', previousQueue);
+        return { success: false, stale: true, revision: previousQueue.revision, error: 'La cola cambió. Vuelve a sincronizarla.' };
+      }
+      const normalizedSongIds = validated.songIds;
+      const revisionFilter = previousQueue.revision === 0
+        ? {
+          $or: [
+            { accountQueueRevision: 0 },
+            { accountQueueRevision: { $exists: false } }
+          ]
+        }
+        : { accountQueueRevision: previousQueue.revision };
+      const persistedQueue = await User.findOneAndUpdate(
+        { _id: authenticatedUserId, ...revisionFilter },
+        {
+          $set: { accountQueue: normalizedSongIds },
+          $inc: { accountQueueRevision: 1 }
+        },
+        { new: true }
+      )
+        .select('accountQueue accountQueueSourceSongIds accountQueueName accountQueueRevision')
+        .lean();
+      if (!persistedQueue) {
+        const latestQueue = await getFreshAccountQueueSnapshot();
+        io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', latestQueue);
+        return { success: false, stale: true, revision: latestQueue.revision, error: 'La cola cambió. Vuelve a sincronizarla.' };
+      }
+      const queue = {
+        revision: Math.max(0, Number(persistedQueue.accountQueueRevision) || 0),
+        songIds: Array.isArray(persistedQueue.accountQueue)
+          ? persistedQueue.accountQueue.map(String)
+          : [],
+        sourceSongIds: Array.isArray(persistedQueue.accountQueueSourceSongIds)
+          ? persistedQueue.accountQueueSourceSongIds.map(String)
+          : [],
+        queueName: typeof persistedQueue.accountQueueName === 'string' && persistedQueue.accountQueueName.trim()
+          ? persistedQueue.accountQueueName.trim()
+          : 'GENERAL'
+      };
+      accountQueueByUser.set(authenticatedUserId, queue);
+      io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', queue);
+      return { success: true, revision: queue.revision };
+    };
+
+    socket.on('accountQueueUpdateRequest', async ({ revision, songIds } = {}, acknowledge = () => {}) => {
+      const result = await runAccountQueueMutation(authenticatedUserId, async () => {
         try {
-          const normalizedSongIds = songIds.map(id => String(id).toLowerCase());
-          const existingSongIds = new Set((await Song.find({ _id: { $in: normalizedSongIds } })
-            .select('_id')
-            .lean()).map(song => String(song._id)));
-          if (normalizedSongIds.some(id => !existingSongIds.has(id))) {
-            return { success: false, error: 'La cola contiene canciones que ya no están disponibles.' };
-          }
-          const persistedQueue = await User.findOneAndUpdate(
-            { _id: authenticatedUserId },
-            {
-              $set: { accountQueue: normalizedSongIds },
-              $inc: { accountQueueRevision: 1 }
-            },
-            { new: true }
-          )
-            .select('accountQueue accountQueueSourceSongIds accountQueueName accountQueueRevision')
-            .lean();
-          if (!persistedQueue) {
-            return { success: false, error: 'No se pudo encontrar la cuenta para guardar la cola.' };
-          }
-          const queue = {
-            revision: Math.max(0, Number(persistedQueue.accountQueueRevision) || 0),
-            songIds: Array.isArray(persistedQueue.accountQueue)
-              ? persistedQueue.accountQueue.map(String)
-              : [],
-            sourceSongIds: Array.isArray(persistedQueue.accountQueueSourceSongIds)
-              ? persistedQueue.accountQueueSourceSongIds.map(String)
-              : [],
-            queueName: typeof persistedQueue.accountQueueName === 'string' && persistedQueue.accountQueueName.trim()
-              ? persistedQueue.accountQueueName.trim()
-              : 'GENERAL'
-          };
-          accountQueueByUser.set(authenticatedUserId, queue);
-          io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', queue);
-          return { success: true, revision: queue.revision };
+          return await persistAccountQueueUpdate(revision, songIds);
         } catch (error) {
           console.error('No se pudo actualizar la cola de la cuenta.', error);
           return { success: false, error: 'No se pudo actualizar la cola de la cuenta.' };
@@ -5797,12 +5981,59 @@ if (isMainModule) {
       acknowledge(result);
     });
 
+    socket.on('accountQueueReplaceRequest', async ({ revision, songIds } = {}, acknowledge = () => {}) => {
+      const result = await runAccountQueueMutation(authenticatedUserId, async () => {
+        const validated = await normalizeAccountQueueSongIds(songIds);
+        if (!validated.success) return validated;
+        const playback = playbackStateByUser.get(authenticatedUserId);
+        if (playback?.transferPending === true) {
+          return { success: false, ownerUnresponsive: true, error: 'La reproducción se está transfiriendo a otro dispositivo.' };
+        }
+        if (!playback?.deviceId) return persistAccountQueueUpdate(revision, validated.songIds);
+        const ownerSocket = getPlaybackOwnerSocket(playback);
+        if (!ownerSocket) {
+          return { success: false, ownerDisconnected: true, error: 'El dispositivo que reproduce no está conectado.' };
+        }
+        const queue = await getFreshAccountQueueSnapshot();
+        if (!Number.isInteger(revision) || revision !== queue.revision) {
+          io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', queue);
+          return { success: false, stale: true, revision: queue.revision, error: 'La cola cambió. Vuelve a sincronizarla.' };
+        }
+        if (ownerSocket.id === socket.id) return persistAccountQueueUpdate(revision, validated.songIds);
+        return { forwardTo: ownerSocket, revision: queue.revision, songIds: validated.songIds };
+      });
+      if (!result?.forwardTo) {
+        acknowledge(result);
+        return;
+      }
+      const { forwardTo, ...command } = result;
+      forwardTo.timeout(15000).emit('accountQueueReplaceCommand', command, (deliveryError, response) => {
+        acknowledge(deliveryError
+          ? { success: false, ownerUnresponsive: true, error: 'El dispositivo que reproduce no respondió.' }
+          : response || { success: false, error: 'No se pudo aplicar el cambio de cola.' });
+      });
+    });
+
     socket.on('accountQueuePlayRequest', async ({ songId, position, revision } = {}, acknowledge = () => {}) => {
       try {
         const queue = await getAccountQueueSnapshot(authenticatedUserId);
         const normalizedSongId = String(songId || '');
         if (!isValidObjectId(normalizedSongId)) {
           acknowledge({ success: false, error: 'La canción solicitada no es válida.' });
+          return;
+        }
+        if (!isCurrentAccountQueuePlayRequest({
+          requestedRevision: revision,
+          currentRevision: queue.revision,
+          songId: normalizedSongId,
+          songIds: queue.songIds
+        })) {
+          acknowledge({
+            success: false,
+            stale: true,
+            revision: queue.revision,
+            error: 'La cola cambió. Actualízala e inténtalo de nuevo.'
+          });
           return;
         }
         const playback = playbackStateByUser.get(authenticatedUserId);
@@ -6086,6 +6317,7 @@ if (isMainModule) {
         acknowledgeResult({ success: true, alreadyOwner: true });
         return;
       }
+      const shouldResumeAfterTransfer = playback.isPlaying === true;
 
       const failTransfer = async errorMessage => {
         const currentPlayback = playbackStateByUser.get(authenticatedUserId);
@@ -6132,7 +6364,8 @@ if (isMainModule) {
         const latestPlayback = playbackStateByUser.get(authenticatedUserId);
         const transferSucceeded = latestPlayback?.transferId === transferId
           && latestPlayback.deviceId === normalizedTargetDeviceId
-          && latestPlayback.isPlaying !== false;
+          && latestPlayback.transferPending !== true
+          && latestPlayback.isPlaying === shouldResumeAfterTransfer;
         acknowledgeResult(transferSucceeded
           ? { success: true }
           : { success: false, error: errorMessage });
@@ -6149,7 +6382,7 @@ if (isMainModule) {
             deviceId: normalizedTargetDeviceId,
             deviceType: targetSocket.data.playbackDeviceType,
             deviceName: normalizePlaybackDeviceName(targetSocket.data.playbackDeviceName),
-            isPlaying: true,
+            isPlaying: shouldResumeAfterTransfer,
             resumeAfterTransfer: false,
             resumeSourceOnTransferFailure: false,
             transferTargetDeviceId: '',
@@ -6188,7 +6421,8 @@ if (isMainModule) {
         }
         const transferSucceeded = currentPlayback?.transferId === transferId
           && currentPlayback.deviceId === normalizedTargetDeviceId
-          && currentPlayback.isPlaying !== false;
+          && currentPlayback.transferPending !== true
+          && currentPlayback.isPlaying === shouldResumeAfterTransfer;
         if (transferSucceeded) playbackSocketByUser.set(authenticatedUserId, targetSocket.id);
         if (!transferSucceeded && currentPlayback?.transferId === transferId) {
           await failTransfer('No se pudo confirmar la reproducción en el dispositivo de destino.');
@@ -6208,7 +6442,7 @@ if (isMainModule) {
           {
             playback: playbackStateByUser.get(authenticatedUserId),
             transferId,
-            resumeAfterTransfer: true,
+            resumeAfterTransfer: shouldResumeAfterTransfer,
             requestedSongId
           },
           (deliveryError, result) => {
@@ -6246,7 +6480,7 @@ if (isMainModule) {
           ...pausedPlayback,
           cover: normalizeSharedPlaybackCover(pausedPlayback.cover),
           isPlaying: false,
-          resumeAfterTransfer: true,
+          resumeAfterTransfer: shouldResumeAfterTransfer,
           resumeSourceOnTransferFailure,
           transferId,
           transferTargetDeviceId: normalizedTargetDeviceId,
@@ -6500,8 +6734,13 @@ if (isMainModule) {
         acknowledge({ success: false, error: 'El anfitrión se ha desconectado.' });
         return;
       }
-      hostSocket.emit('listenTogetherQueueSnapshotRequest', { sessionId: session.sessionId });
-      acknowledge({ success: true });
+      hostSocket.timeout(12000).emit(
+        'listenTogetherQueueSnapshotRequest',
+        { sessionId: session.sessionId },
+        (timeoutError, response) => acknowledge(timeoutError
+          ? { success: false, error: 'El anfitrión no respondió al snapshot de la cola.' }
+          : response || { success: false, error: 'El anfitrión no pudo publicar el snapshot de la cola.' })
+      );
     });
 
     socket.on('listenTogetherJamRequest', ({ sessionId } = {}, acknowledge = () => {}) => {
@@ -6724,6 +6963,56 @@ if (isMainModule) {
       );
     });
 
+    socket.on('listenTogetherQueueAdvance', ({
+      sessionId,
+      revision,
+      sourceCount = 0,
+      upcomingCount = 0
+    } = {}, acknowledge = () => {}) => {
+      const session = listenTogetherQueueSessions.get(String(sessionId || ''));
+      if (!session || session.hostId !== authenticatedUserId || session.hostSocketId !== socket.id) {
+        acknowledge({ success: false, error: 'Solo el anfitrión puede avanzar la cola compartida.' });
+        return;
+      }
+      if (session.jamQueueMutationInFlight) {
+        acknowledge({ success: false, error: 'La cola se está actualizando.' });
+        return;
+      }
+      if (revision !== session.queueRevision) {
+        acknowledge({
+          success: false,
+          stale: true,
+          revision: session.queueRevision
+        });
+        return;
+      }
+      if (
+        !Number.isInteger(sourceCount)
+        || sourceCount < 0
+        || sourceCount > session.songIds.length
+        || !Number.isInteger(upcomingCount)
+        || upcomingCount < 0
+        || upcomingCount > session.upcomingSongIds.length
+        || sourceCount + upcomingCount < 1
+      ) {
+        acknowledge({ success: false, error: 'El avance de la cola compartida no es válido.' });
+        return;
+      }
+      session.jamQueueMutationInFlight = true;
+      session.songIds = session.songIds.slice(sourceCount);
+      session.upcomingSongIds = session.upcomingSongIds.slice(upcomingCount);
+      session.queueRevision += 1;
+      session.jamQueueMutationInFlight = false;
+      const payload = {
+        sessionId: session.sessionId,
+        revision: session.queueRevision,
+        sourceCount,
+        upcomingCount
+      };
+      io.to(session.room).emit('listenTogetherQueueAdvanced', payload);
+      acknowledge({ success: true, revision: session.queueRevision });
+    });
+
     socket.on('listenTogetherQueueSnapshot', async ({
       sessionId,
       songIds,
@@ -6750,8 +7039,8 @@ if (isMainModule) {
         acknowledge({ success: false, error: 'La cola compartida contiene canciones no válidas.' });
         return;
       }
+      session.jamQueueMutationInFlight = true;
       try {
-        const queueRevision = ++session.queueRevision;
         const normalizedSongIds = songIds.map(id => String(id).toLowerCase());
         const normalizedUpcomingSongIds = upcomingSongIds.map(id => String(id).toLowerCase());
         const normalizedQueueName = typeof queueName === 'string' && queueName.trim()
@@ -6764,18 +7053,21 @@ if (isMainModule) {
           .lean()).map(song => String(song._id)));
         if (
           listenTogetherQueueSessions.get(session.sessionId) !== session
-          || session.queueRevision !== queueRevision
         ) {
-          acknowledge({ success: true });
+          session.jamQueueMutationInFlight = false;
+          acknowledge({ success: false, superseded: true, error: 'La sesión de cola ya terminó.' });
           return;
         }
         if (
           normalizedSongIds.some(id => !existingSongIds.has(id))
           || normalizedUpcomingSongIds.some(id => !existingSongIds.has(id))
         ) {
+          session.jamQueueMutationInFlight = false;
           acknowledge({ success: false, error: 'La cola compartida contiene canciones que ya no están disponibles.' });
           return;
         }
+        const queueRevision = session.queueRevision + 1;
+        session.queueRevision = queueRevision;
         io.to(session.room).emit('listenTogetherQueueSnapshot', {
           sessionId: session.sessionId,
           revision: queueRevision,
@@ -6786,8 +7078,10 @@ if (isMainModule) {
         session.songIds = normalizedSongIds;
         session.upcomingSongIds = normalizedUpcomingSongIds;
         session.queueName = normalizedQueueName;
+        session.jamQueueMutationInFlight = false;
         acknowledge({ success: true, revision: queueRevision });
       } catch (error) {
+        session.jamQueueMutationInFlight = false;
         console.error('No se pudo validar la cola compartida.', error);
         acknowledge({ success: false, error: 'No se pudo validar la cola compartida.' });
       }

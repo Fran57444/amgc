@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import './style.css'
 import { initMusicPlayer } from './script'
+import { importOfflineStorageRecord } from './offlineStore.js'
 
 const appAscii = `            
              ;x            
@@ -22,7 +23,75 @@ function App() {
 
   useEffect(() => {
     const cleanup = initMusicPlayer();
-    return cleanup;
+    const migrationMarker = 'amgc-desktop-storage-migration-v1';
+    const migrationTimers = { reload: null, retry: null, hide: null };
+    let migrationRetryCount = 0;
+    const desktop = window.amgcDesktop;
+    const unsubscribeMigration = desktop?.subscribeLegacyStorageMigration?.(async payload => {
+      if (payload.type === 'localStorage') {
+        payload.entries.forEach(([key, value]) => localStorage.setItem(key, value));
+        return;
+      }
+      if (payload.type === 'record') {
+        await importOfflineStorageRecord(payload.storeName, payload.record);
+        return;
+      }
+      if (payload.type === 'complete') {
+        Object.values(migrationTimers).forEach(timer => {
+          if (timer) window.clearTimeout(timer);
+        });
+        migrationTimers.retry = null;
+        migrationTimers.hide = null;
+        localStorage.setItem(migrationMarker, 'complete');
+        const popup = document.getElementById('storage-migration-popup');
+        if (popup) {
+          popup.classList.remove('active');
+          popup.hidden = true;
+        }
+        migrationTimers.reload = window.setTimeout(() => window.location.reload(), 800);
+        return;
+      }
+      if (payload.type === 'error') {
+        console.error('No se pudo migrar la caché anterior de Electron.', payload.message);
+        const popup = document.getElementById('storage-migration-popup');
+        const title = document.getElementById('storage-migration-popup-title');
+        const message = document.getElementById('storage-migration-popup-message');
+        if (popup && title && message) {
+          title.textContent = 'No se pudo migrar la caché offline';
+          message.textContent = migrationRetryCount === 0
+            ? 'Se reintentará automáticamente en unos segundos.'
+            : payload.message || 'Se volverá a intentar al iniciar AMGC.';
+          popup.classList.add('error', 'active');
+          popup.hidden = false;
+          if (migrationTimers.hide) window.clearTimeout(migrationTimers.hide);
+          migrationTimers.hide = window.setTimeout(() => {
+            popup.classList.remove('active');
+            popup.hidden = true;
+          }, 9000);
+        }
+        if (migrationRetryCount === 0 && !localStorage.getItem(migrationMarker)) {
+          migrationRetryCount += 1;
+          migrationTimers.retry = window.setTimeout(() => {
+            migrationTimers.retry = null;
+            desktop.startLegacyStorageMigration?.().catch(error => {
+              console.error('No se pudo reintentar la migración de la caché anterior.', error);
+            });
+          }, 30000);
+        }
+      }
+    });
+    if (desktop?.isDesktopApp && !localStorage.getItem(migrationMarker)) {
+      desktop.startLegacyStorageMigration?.().catch(error => {
+        console.error('No se pudo iniciar la migración de la caché anterior de Electron.', error);
+      });
+    }
+    return () => {
+      cleanup();
+      unsubscribeMigration?.();
+      Object.values(migrationTimers).forEach(timer => {
+        if (timer) window.clearTimeout(timer);
+      });
+    };
   }, []);
 
   return (
@@ -75,6 +144,28 @@ function App() {
             </div>
             <div className="yt-download-progress-text">
               <span id="offline-download-progress-label">0%</span>
+            </div>
+          </div>
+
+          <div id="render-wakeup-popup" className="yt-download-popup render-wakeup-popup" role="status" aria-live="polite" hidden>
+            <div className="yt-download-popup-header">
+              <span className="spinner render-wakeup-spinner" aria-hidden="true"></span>
+              <div>
+                <strong id="render-wakeup-popup-title">Conectando con Render</strong>
+              </div>
+            </div>
+            <div className="yt-download-progress-bar render-wakeup-progress-bar" aria-hidden="true">
+              <div className="yt-download-progress-fill render-wakeup-progress-fill"></div>
+            </div>
+          </div>
+
+          <div id="storage-migration-popup" className="yt-download-popup storage-migration-popup" role="status" aria-live="polite" hidden>
+            <div className="yt-download-popup-header">
+              <span className="yt-download-popup-icon" aria-hidden="true">!</span>
+              <div>
+                <strong id="storage-migration-popup-title">Migrando caché offline</strong>
+                <small id="storage-migration-popup-message">Preparando datos guardados...</small>
+              </div>
             </div>
           </div>
         </div>

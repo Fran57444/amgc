@@ -1,21 +1,108 @@
-import { app, BrowserWindow, ipcMain, nativeImage, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, nativeImage, net, protocol, session, shell } from 'electron';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { appendFile, readFileSync } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
+import { appendFile, createWriteStream, readFileSync } from 'node:fs';
+import { mkdir, openAsBlob, rm, stat } from 'node:fs/promises';
+import { hostname } from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { pathToFileURL } from 'node:url';
 import dotenv from 'dotenv';
 import DiscordRPC from 'discord-rpc';
 import updaterPackage from 'electron-updater';
 
 const { autoUpdater } = updaterPackage;
+const localFrontendScheme = 'amgc';
+const localFrontendOrigin = `${localFrontendScheme}://app`;
+const localFrontendUrl = `${localFrontendOrigin}/`;
+protocol.registerSchemesAsPrivileged([{
+    scheme: localFrontendScheme,
+    privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        corsEnabled: true,
+        allowServiceWorkers: true,
+        stream: true
+    }
+}]);
 
 const productionUrl = 'https://mmamgc.onrender.com/';
+const legacyStorageOrigin = new URL(productionUrl).origin;
 const developmentUrl = 'http://127.0.0.1:5163/';
 const isDevelopment = process.argv.includes('--dev');
-const appUrl = isDevelopment ? developmentUrl : productionUrl;
-const trustedOrigins = new Set([new URL(productionUrl).origin, new URL(developmentUrl).origin]);
+const appUrl = isDevelopment ? developmentUrl : localFrontendUrl;
+const trustedOrigins = new Set([localFrontendOrigin, new URL(developmentUrl).origin]);
 const desktopDownloadKey = randomBytes(32).toString('hex');
+let mainWindow = null;
+let legacyStorageMigrationWindow = null;
+let legacyStorageMigrationFinished = false;
+let legacyStorageMigrationStarting = null;
+let legacyStorageTransferSequence = 0;
+const pendingLegacyStorageTransfers = new Map();
+const legacyStorageExporterScript = `(() => {
+    const send = payload => window.amgcStorageMigration.transferLegacyStorage(payload);
+    const readRecord = (database, storeName, key) => new Promise((resolve, reject) => {
+        const request = database.transaction(storeName, 'readonly').objectStore(storeName).get(key);
+        request.onsuccess = () => resolve(request.result || null);
+        request.onerror = () => reject(request.error || new Error('No se pudo leer un registro de la caché anterior.'));
+    });
+    const encodeBlob = async blob => {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        let binary = '';
+        for (let offset = 0; offset < bytes.length; offset += 32768) {
+            binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
+        }
+        return { __amgcBlob: true, type: blob.type || '', data: btoa(binary) };
+    };
+    const run = async () => {
+        const entries = [];
+        for (let index = 0; index < localStorage.length; index += 1) {
+            const key = localStorage.key(index);
+            if (key !== null) entries.push([key, localStorage.getItem(key) || '']);
+        }
+        await send({ type: 'localStorage', entries });
+
+        const databases = await indexedDB.databases();
+        const offlineDatabase = databases.find(database => database.name === 'amgc-offline-cache');
+        if (offlineDatabase) {
+            const openRequest = indexedDB.open(offlineDatabase.name);
+            const database = await new Promise((resolve, reject) => {
+                openRequest.onsuccess = () => resolve(openRequest.result);
+                openRequest.onerror = () => reject(openRequest.error || new Error('No se pudo abrir la caché anterior.'));
+            });
+            try {
+                for (const storeName of ['libraries', 'playlists', 'friends', 'media']) {
+                    if (!database.objectStoreNames.contains(storeName)) continue;
+                    const keys = await new Promise((resolve, reject) => {
+                        const request = database.transaction(storeName, 'readonly').objectStore(storeName).getAllKeys();
+                        request.onsuccess = () => resolve(request.result || []);
+                        request.onerror = () => reject(request.error || new Error('No se pudieron leer las claves offline.'));
+                    });
+                    for (const key of keys) {
+                        const record = await readRecord(database, storeName, key);
+                        if (!record) continue;
+                        if (storeName === 'media' && record.blob instanceof Blob) {
+                            record.blob = await encodeBlob(record.blob);
+                        }
+                        await send({ type: 'record', storeName, record });
+                    }
+                }
+            } finally {
+                database.close();
+            }
+        }
+        await send({ type: 'complete' });
+    };
+    void run().catch(async error => {
+        try {
+            await send({ type: 'error', message: error?.message || 'Falló la migración del almacenamiento local.' });
+        } catch (transferError) {
+            console.error('No se pudo notificar el error de migración.', transferError);
+        }
+    });
+})()`;
 function createTaskbarIcon(png) {
     return nativeImage.createFromBuffer(Buffer.from(png, 'base64'));
 }
@@ -274,11 +361,185 @@ function startLocalDownloader() {
 
 function isTrustedSender(event) {
     try {
-        return trustedOrigins.has(new URL(event.senderFrame.url).origin);
+        return trustedOrigins.has(getUrlOrigin(event.senderFrame.url));
     } catch {
         return false;
     }
 }
+
+function getUrlOrigin(value) {
+    const url = new URL(value);
+    if (
+        url.protocol === `${localFrontendScheme}:`
+        && url.hostname === 'app'
+        && !url.port
+        && !url.username
+        && !url.password
+    ) {
+        return localFrontendOrigin;
+    }
+    return url.origin;
+}
+
+function isValidLegacyStoragePayload(payload) {
+    if (!payload || typeof payload !== 'object') return false;
+    if (payload.type === 'localStorage') {
+        return Array.isArray(payload.entries)
+            && payload.entries.every(entry => (
+                Array.isArray(entry)
+                && typeof entry[0] === 'string'
+                && typeof entry[1] === 'string'
+            ));
+    }
+    if (payload.type === 'record') {
+        return ['libraries', 'playlists', 'friends', 'media'].includes(payload.storeName)
+            && payload.record
+            && typeof payload.record === 'object'
+            && !Array.isArray(payload.record);
+    }
+    return payload.type === 'complete'
+        || (payload.type === 'error' && typeof payload.message === 'string');
+}
+
+async function startLegacyStorageMigration() {
+    if (isDevelopment) return { status: 'skipped-in-development' };
+    if (legacyStorageMigrationFinished) return { status: 'complete' };
+    if (legacyStorageMigrationWindow && !legacyStorageMigrationWindow.isDestroyed()) {
+        return { status: 'running' };
+    }
+    if (legacyStorageMigrationStarting) return legacyStorageMigrationStarting;
+
+    legacyStorageMigrationStarting = (async () => {
+        await session.defaultSession.clearStorageData({
+            origin: legacyStorageOrigin,
+            storages: ['serviceworkers']
+        });
+        if (!mainWindow || mainWindow.isDestroyed()) {
+            throw new Error('La ventana principal de AMGC ya no está disponible.');
+        }
+
+        const migrationWindow = new BrowserWindow({
+            show: false,
+            width: 360,
+            height: 240,
+            webPreferences: {
+                preload: path.join(app.getAppPath(), 'electron', 'migration-preload.cjs'),
+                contextIsolation: true,
+                nodeIntegration: false,
+                sandbox: true,
+                webSecurity: true
+            }
+        });
+        legacyStorageMigrationWindow = migrationWindow;
+        migrationWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+        migrationWindow.webContents.on('will-navigate', (event, targetUrl) => {
+            try {
+                if (getUrlOrigin(targetUrl) !== legacyStorageOrigin) event.preventDefault();
+            } catch {
+                event.preventDefault();
+            }
+        });
+        migrationWindow.webContents.once('did-finish-load', () => {
+            if (legacyStorageMigrationWindow !== migrationWindow) return;
+            void migrationWindow.webContents.executeJavaScript(legacyStorageExporterScript)
+                .catch(error => {
+                    console.error('No se pudo leer la caché anterior de Electron.', error);
+                    migrationWindow.webContents.send('amgc:legacy-storage-error', error.message);
+                });
+        });
+        migrationWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedUrl, isMainFrame) => {
+            if (!isMainFrame || errorCode === -3) return;
+            console.warn(`No se pudo abrir la caché anterior para migrarla: ${errorDescription} (${errorCode}).`);
+            mainWindow?.webContents.send(
+                'amgc:legacy-storage-error',
+                'No fue posible acceder todavía a la caché anterior. Se volverá a intentar al iniciar AMGC.'
+            );
+            migrationWindow.close();
+            legacyStorageMigrationWindow = null;
+        });
+        migrationWindow.on('closed', () => {
+            if (legacyStorageMigrationWindow === migrationWindow) {
+                legacyStorageMigrationWindow = null;
+            }
+        });
+
+        await migrationWindow.loadURL(productionUrl);
+        return { status: 'running' };
+    })().finally(() => {
+        legacyStorageMigrationStarting = null;
+    });
+    return legacyStorageMigrationStarting;
+}
+
+ipcMain.handle('amgc:legacy-storage-start', event => {
+    if (!isTrustedSender(event) || event.sender.id !== mainWindow?.webContents.id) {
+        throw new Error('Origen no autorizado para migrar el almacenamiento local.');
+    }
+    return startLegacyStorageMigration();
+});
+
+ipcMain.handle('amgc:legacy-storage-transfer', (event, payload) => {
+    let senderOrigin = '';
+    try {
+        senderOrigin = getUrlOrigin(event.senderFrame.url);
+    } catch {
+        senderOrigin = '';
+    }
+    if (
+        !legacyStorageMigrationWindow
+        || event.sender.id !== legacyStorageMigrationWindow.webContents.id
+        || senderOrigin !== legacyStorageOrigin
+        || !isValidLegacyStoragePayload(payload)
+    ) {
+        throw new Error('El origen no está autorizado para transferir datos de almacenamiento.');
+    }
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) {
+        throw new Error('La ventana principal de AMGC ya no está disponible.');
+    }
+
+    const transferId = ++legacyStorageTransferSequence;
+    return new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+            pendingLegacyStorageTransfers.delete(transferId);
+            reject(new Error('La migración local no recibió confirmación a tiempo.'));
+        }, payload.storeName === 'media' ? 120000 : 30000);
+        pendingLegacyStorageTransfers.set(transferId, {
+            resolve,
+            reject,
+            timeout,
+            type: payload.type
+        });
+        mainWindow.webContents.send('amgc:legacy-storage-record', { transferId, payload });
+    });
+});
+
+ipcMain.handle('amgc:legacy-storage-ack', (event, transferId, errorMessage = '') => {
+    if (!isTrustedSender(event) || event.sender.id !== mainWindow?.webContents.id) {
+        throw new Error('Origen no autorizado para confirmar la migración local.');
+    }
+    const transfer = pendingLegacyStorageTransfers.get(transferId);
+    if (!transfer) return false;
+    clearTimeout(transfer.timeout);
+    pendingLegacyStorageTransfers.delete(transferId);
+    if (errorMessage) {
+        transfer.reject(new Error(String(errorMessage)));
+        return true;
+    }
+    transfer.resolve(true);
+    if (transfer.type === 'complete') {
+        legacyStorageMigrationFinished = true;
+        setTimeout(() => {
+            if (legacyStorageMigrationWindow && !legacyStorageMigrationWindow.isDestroyed()) {
+                legacyStorageMigrationWindow.close();
+            }
+        }, 300);
+    } else if (transfer.type === 'error') {
+        if (legacyStorageMigrationWindow && !legacyStorageMigrationWindow.isDestroyed()) {
+            legacyStorageMigrationWindow.close();
+        }
+    }
+    return true;
+});
 
 ipcMain.on('amgc:taskbar-playback-state', (event, isPlaying) => {
     if (!isTrustedSender(event) || typeof isPlaying !== 'boolean') return;
@@ -289,6 +550,14 @@ ipcMain.on('amgc:taskbar-playback-state', (event, isPlaying) => {
 ipcMain.handle('amgc:update:get-state', event => {
     if (!isTrustedSender(event)) throw new Error('Origen no autorizado para consultar actualizaciones.');
     return desktopUpdateState;
+});
+
+ipcMain.handle('amgc:update:check', async event => {
+    if (!isTrustedSender(event)) throw new Error('Origen no autorizado para comprobar actualizaciones.');
+    if (!app.isPackaged || process.platform !== 'win32') {
+        throw new Error('La comprobación de actualizaciones no está disponible en esta instalación.');
+    }
+    return autoUpdater.checkForUpdates();
 });
 
 ipcMain.handle('amgc:update:download', async event => {
@@ -360,11 +629,13 @@ async function publishDiscordPresenceSnapshot(presence, revision) {
             status_display_type: 2,
             instance: false
         };
+        activity.assets = {
+            small_image: 'amgc_logo',
+            small_text: 'AMGC',
+            ...(largeImageUrl ? { large_image: largeImageUrl } : {}),
+            ...(largeImageUrl && discordImageText ? { large_text: discordImageText } : {})
+        };
         if (largeImageUrl) {
-            activity.assets = {
-                large_image: largeImageUrl,
-                ...(discordImageText ? { large_text: discordImageText } : {})
-            };
             logDiscordArtworkStatus('attached', 'URL HTTPS de portada adjuntada al payload RPC.');
         } else {
             logDiscordArtworkStatus('no-cover', 'No se recibió una URL de portada para esta canción.');
@@ -493,26 +764,197 @@ ipcMain.handle('amgc:download-youtube', async (event, ytLink, fileName, saveLoca
         },
         body: JSON.stringify({ ytLink: url.href, fileName, saveLocally })
     });
-    const result = await response.json().catch(() => null);
     if (!response.ok) {
+        const result = await response.json().catch(() => null);
         throw new Error(result?.error || `El descargador local respondió ${response.status}.`);
     }
-    if (typeof result?.title !== 'string') {
-        throw new Error('El descargador local devolvió una respuesta incompleta.');
-    }
     if (saveLocally) {
+        const result = await response.json().catch(() => null);
+        if (typeof result?.title !== 'string') {
+            throw new Error('El descargador local devolvió una respuesta incompleta.');
+        }
         if (typeof result.fileName !== 'string' || typeof result.path !== 'string') {
             throw new Error('El descargador local devolvió una respuesta incompleta.');
         }
         return result;
     }
-    if (typeof result.audio !== 'string') {
+    const encodedTitle = response.headers.get('x-amgc-audio-title');
+    const contentLength = Number(response.headers.get('content-length'));
+    if (!encodedTitle || !Number.isSafeInteger(contentLength) || contentLength <= 0 || contentLength > 100 * 1024 * 1024) {
         throw new Error('El descargador local devolvió una respuesta incompleta.');
     }
+    let title;
+    try {
+        title = decodeURIComponent(encodedTitle);
+    } catch {
+        throw new Error('El descargador local devolvió un título no válido.');
+    }
+    const audio = Buffer.from(await response.arrayBuffer());
+    if (audio.length !== contentLength) {
+        throw new Error('La descarga local de audio llegó incompleta.');
+    }
     return {
-        title: result.title,
-        bytes: Uint8Array.from(Buffer.from(result.audio, 'base64'))
+        title,
+        bytes: new Uint8Array(audio)
     };
+});
+
+ipcMain.handle('amgc:upload-youtube-song', async (event, {
+    apiUrl,
+    accessToken,
+    ytLink,
+    fileName,
+    fields,
+    cover
+} = {}) => {
+    if (!isTrustedSender(event)) throw new Error('Origen no autorizado para subir audio de YouTube.');
+    let targetUrl;
+    let youtubeUrl;
+    try {
+        targetUrl = new URL(String(apiUrl || ''));
+        youtubeUrl = new URL(String(ytLink || ''));
+    } catch {
+        throw new Error('La dirección del servicio o el enlace de YouTube no es válido.');
+    }
+    if (targetUrl.protocol === 'amgc:' && targetUrl.hostname === 'app') {
+        targetUrl = new URL('/api/songs', productionUrl);
+    }
+    const isLocalApi = ['localhost', '127.0.0.1'].includes(targetUrl.hostname)
+        && ['http:', 'https:'].includes(targetUrl.protocol);
+    if (
+        targetUrl.pathname.replace(/\/+$/, '') !== '/api/songs'
+        || targetUrl.search
+        || targetUrl.hash
+        || !(targetUrl.protocol === 'https:' && targetUrl.hostname === 'mmamgc.onrender.com')
+            && !isLocalApi
+    ) {
+        throw new Error('El destino para subir la canción no está autorizado.');
+    }
+    const youtubeHost = youtubeUrl.hostname.replace(/^www\./, '').toLowerCase();
+    if (!['youtube.com', 'm.youtube.com', 'youtu.be'].includes(youtubeHost)) {
+        throw new Error('El enlace de YouTube no es válido.');
+    }
+    if (typeof accessToken !== 'string' || !accessToken.trim() || accessToken.length > 8192) {
+        throw new Error('La sesión no está disponible para subir la canción.');
+    }
+    if (!Array.isArray(fields) || fields.length > 50) {
+        throw new Error('Los datos de la canción no son válidos.');
+    }
+
+    const formFields = [];
+    for (const entry of fields) {
+        if (
+            !Array.isArray(entry)
+            || entry.length !== 2
+            || typeof entry[0] !== 'string'
+            || !/^[a-zA-Z0-9_-]{1,80}$/.test(entry[0])
+            || typeof entry[1] !== 'string'
+            || entry[1].length > 250000
+            || ['mp3', 'cover', 'ytLink'].includes(entry[0])
+        ) {
+            throw new Error('Los datos de la canción no son válidos.');
+        }
+        formFields.push(entry);
+    }
+    if (cover && (
+        typeof cover.name !== 'string'
+        || typeof cover.type !== 'string'
+        || !ArrayBuffer.isView(cover.bytes)
+        || cover.bytes.byteLength > 10 * 1024 * 1024
+    )) {
+        throw new Error('La portada supera el tamaño permitido o no es válida.');
+    }
+
+    const downloaderOrigin = await startLocalDownloader();
+    const downloadResponse = await fetch(`${downloaderOrigin}/desktop/yt-download`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'X-Desktop-Download-Key': desktopDownloadKey
+        },
+        body: JSON.stringify({ ytLink: youtubeUrl.href, fileName, saveLocally: false })
+    });
+    if (!downloadResponse.ok) {
+        const result = await downloadResponse.json().catch(() => null);
+        throw new Error(result?.error || `El descargador local respondió ${downloadResponse.status}.`);
+    }
+
+    const encodedTitle = downloadResponse.headers.get('x-amgc-audio-title');
+    const contentLength = Number(downloadResponse.headers.get('content-length'));
+    if (
+        !encodedTitle
+        || !Number.isSafeInteger(contentLength)
+        || contentLength <= 0
+        || contentLength > 100 * 1024 * 1024
+        || !downloadResponse.body
+    ) {
+        throw new Error('El descargador local devolvió una respuesta incompleta o demasiado grande.');
+    }
+    let title;
+    try {
+        title = decodeURIComponent(encodedTitle);
+    } catch {
+        throw new Error('El descargador local devolvió un título no válido.');
+    }
+
+    const temporaryDirectory = path.join(app.getPath('temp'), 'amgc-youtube-upload');
+    const temporaryAudioPath = path.join(temporaryDirectory, `${randomBytes(16).toString('hex')}.mp3`);
+    await mkdir(temporaryDirectory, { recursive: true });
+    try {
+        await pipeline(
+            Readable.fromWeb(downloadResponse.body),
+            createWriteStream(temporaryAudioPath, { flags: 'wx' })
+        );
+        const audioStats = await stat(temporaryAudioPath);
+        if (audioStats.size !== contentLength || audioStats.size > 100 * 1024 * 1024) {
+            throw new Error('La descarga local de audio llegó incompleta.');
+        }
+
+        const uploadForm = new FormData();
+        for (const [fieldName, value] of formFields) uploadForm.append(fieldName, value);
+        const requestedName = typeof fileName === 'string' && fileName.trim()
+            ? fileName.trim().slice(0, 180)
+            : `${title}.mp3`;
+        uploadForm.append('fileName', requestedName);
+        uploadForm.append(
+            'mp3',
+            await openAsBlob(temporaryAudioPath, { type: 'audio/mpeg' }),
+            requestedName
+        );
+        if (cover) {
+            uploadForm.append(
+                'cover',
+                new Blob([cover.bytes], { type: cover.type || 'application/octet-stream' }),
+                cover.name.slice(0, 180)
+            );
+        }
+
+        const controller = new AbortController();
+        const uploadTimeout = setTimeout(() => controller.abort(), 120000);
+        try {
+            const uploadResponse = await fetch(targetUrl, {
+                method: 'POST',
+                headers: { Authorization: `Bearer ${accessToken}` },
+                body: uploadForm,
+                signal: controller.signal
+            });
+            const result = await uploadResponse.json().catch(() => null);
+            return {
+                success: uploadResponse.ok,
+                status: uploadResponse.status,
+                result
+            };
+        } catch (error) {
+            if (controller.signal.aborted) {
+                throw new Error('La subida de la canción tardó demasiado y se canceló.');
+            }
+            throw error;
+        } finally {
+            clearTimeout(uploadTimeout);
+        }
+    } finally {
+        await rm(temporaryAudioPath, { force: true });
+    }
 });
 
 ipcMain.handle('amgc:discord-presence', async (event, presence) => {
@@ -580,6 +1022,11 @@ ipcMain.handle('amgc:discord-status', event => {
     };
 });
 
+ipcMain.handle('amgc:device-name', event => {
+    if (!isTrustedSender(event)) throw new Error('Origen no autorizado para consultar el nombre del equipo.');
+    return hostname();
+});
+
 ipcMain.handle('amgc:open-local-mp3-folder', async event => {
     if (!isTrustedSender(event)) throw new Error('Origen no autorizado para abrir esta carpeta.');
     const directory = getLocalMp3Directory();
@@ -616,12 +1063,21 @@ function createMainWindow() {
             webSecurity: true
         }
     });
+    mainWindow = window;
 
     updateTaskbarButtons(window, false);
 
     window.webContents.session.webRequest.onBeforeRequest({
-        urls: [`${new URL(productionUrl).origin}/api/media/*`]
+        urls: [`${legacyStorageOrigin}/*`]
     }, (details, callback) => {
+        if (legacyStorageMigrationWindow?.webContents.id === details.webContentsId) {
+            callback({ cancel: details.resourceType !== 'mainFrame' });
+            return;
+        }
+        if (!details.url.startsWith(`${legacyStorageOrigin}/api/media/`)) {
+            callback({});
+            return;
+        }
         if (details.method !== 'GET') {
             callback({});
             return;
@@ -657,6 +1113,25 @@ function createMainWindow() {
             callback({ redirectURL: fallbackUrl.href });
         });
     });
+    window.webContents.session.webRequest.onHeadersReceived({
+        urls: [`${legacyStorageOrigin}/*`]
+    }, (details, callback) => {
+        if (
+            legacyStorageMigrationWindow?.webContents.id === details.webContentsId
+            && details.resourceType === 'mainFrame'
+        ) {
+            const responseHeaders = { ...details.responseHeaders };
+            Object.keys(responseHeaders).forEach(header => {
+                if (header.toLowerCase() === 'content-security-policy') delete responseHeaders[header];
+            });
+            responseHeaders['Content-Security-Policy'] = [
+                "default-src 'none'; script-src 'none'; script-src-elem 'none';"
+            ];
+            callback({ responseHeaders });
+            return;
+        }
+        callback({ responseHeaders: details.responseHeaders });
+    });
 
     window.webContents.setWindowOpenHandler(({ url }) => {
         void openExternalUrl(url);
@@ -664,7 +1139,7 @@ function createMainWindow() {
     });
 
     window.webContents.on('will-navigate', (event, targetUrl) => {
-        if (trustedOrigins.has(new URL(targetUrl).origin)) return;
+        if (trustedOrigins.has(getUrlOrigin(targetUrl))) return;
         event.preventDefault();
         void openExternalUrl(targetUrl);
     });
@@ -674,12 +1149,52 @@ function createMainWindow() {
             console.error(`No se pudo cargar ${validatedUrl}: ${errorDescription} (${errorCode}).`);
         }
     });
+    window.on('closed', () => {
+        if (mainWindow === window) mainWindow = null;
+        if (legacyStorageMigrationWindow && !legacyStorageMigrationWindow.isDestroyed()) {
+            legacyStorageMigrationWindow.close();
+        }
+        pendingLegacyStorageTransfers.forEach(transfer => {
+            clearTimeout(transfer.timeout);
+            transfer.reject(new Error('La ventana principal de AMGC se cerró durante la migración.'));
+        });
+        pendingLegacyStorageTransfers.clear();
+    });
 
     void window.loadURL(appUrl);
     return window;
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+    const frontendDirectory = path.join(app.getAppPath(), 'dist');
+    await protocol.handle(localFrontendScheme, async request => {
+        let requestedPath;
+        try {
+            const requestUrl = new URL(request.url);
+            if (requestUrl.hostname !== 'app' || !['GET', 'HEAD'].includes(request.method)) {
+                return new Response('Not found', { status: 404 });
+            }
+            requestedPath = decodeURIComponent(requestUrl.pathname === '/' ? '/index.html' : requestUrl.pathname);
+        } catch {
+            return new Response('Not found', { status: 404 });
+        }
+
+        const filePath = path.resolve(frontendDirectory, `.${requestedPath}`);
+        const relativePath = path.relative(frontendDirectory, filePath);
+        if (
+            relativePath === '..'
+            || relativePath.startsWith(`..${path.sep}`)
+            || path.isAbsolute(relativePath)
+        ) {
+            return new Response('Forbidden', { status: 403 });
+        }
+        try {
+            return await net.fetch(pathToFileURL(filePath).href);
+        } catch (error) {
+            console.error(`No se pudo servir el recurso local ${requestedPath}.`, error);
+            return new Response('Not found', { status: 404 });
+        }
+    });
     startDiscordRpc();
     void startLocalDownloader().catch(error => {
         console.error('El descargador local de YouTube no está disponible.', error);

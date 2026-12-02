@@ -2,7 +2,8 @@ import react, { reactCompilerPreset } from '@vitejs/plugin-react'
 import babel from '@rolldown/plugin-babel'
 import { defineConfig } from 'vite'
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
+  base: mode === 'desktop' ? './' : '/',
   plugins: [
     react(),
     babel({ presets: [reactCompilerPreset()] })
@@ -19,4 +20,4 @@ export default defineConfig({
       '/mp3': 'http://localhost:5000'
     }
   }
-})
+}))

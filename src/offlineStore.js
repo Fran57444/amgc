@@ -220,3 +220,26 @@ export async function saveOfflineMediaFile(key, localPath, contentType = '', sou
         updatedAt: Date.now()
     });
 }
+
+export async function importOfflineStorageRecord(storeName, record) {
+    if (!['libraries', 'playlists', 'friends', 'media'].includes(storeName)) {
+        throw new Error('El tipo de caché offline que se intenta migrar no es válido.');
+    }
+    if (!record || typeof record !== 'object' || Array.isArray(record)) {
+        throw new Error('El registro de caché offline que se intenta migrar no es válido.');
+    }
+
+    let importedRecord = record;
+    if (storeName === 'media' && record.blob?.__amgcBlob === true) {
+        const binary = atob(record.blob.data);
+        const bytes = new Uint8Array(binary.length);
+        for (let index = 0; index < binary.length; index += 1) {
+            bytes[index] = binary.charCodeAt(index);
+        }
+        importedRecord = {
+            ...record,
+            blob: new Blob([bytes], { type: record.blob.type || '' })
+        };
+    }
+    await writeRecord(storeName, importedRecord);
+}

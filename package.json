@@ -10,8 +10,8 @@
     "start": "node backend/server.js",
     "desktop": "electron .",
     "desktop:dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5163 && electron . --dev\"",
-    "desktop:build": "npm run build && electron-builder --win nsis",
-    "desktop:publish": "npm run build && electron-builder --win nsis --publish always",
+    "desktop:build": "vite build --mode desktop && electron-builder --win nsis",
+    "desktop:publish": "vite build --mode desktop && electron-builder --win nsis --publish always",
     "mobile:build": "vite build mobile --config vite.config.js",
     "android:add": "cap add android",
     "android:sync": "npm run mobile:build && cap sync android",
@@ -23,6 +23,7 @@
     "analyze:media": "node backend/analyze-media-traffic.js",
     "build": "vite build",
     "lint": "oxlint",
+    "test:playback": "node --test tests/playbackQueue.test.js",
     "preview": "vite preview"
   },
   "build": {
@@ -39,6 +40,7 @@
     "files": [
       "electron/**",
       "backend/**",
+      "dist/**",
       "package.json"
     ],
     "win": {
