@@ -1,8 +1,8 @@
 import { app, BrowserWindow, ipcMain, nativeImage, net, protocol, session, shell } from 'electron';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { appendFile, createWriteStream, readFileSync } from 'node:fs';
-import { mkdir, openAsBlob, rm, stat } from 'node:fs/promises';
+import { appendFile, createWriteStream, openAsBlob, readFileSync } from 'node:fs';
+import { mkdir, rm, stat } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
