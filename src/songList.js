@@ -19,8 +19,6 @@ export function createSongListRenderer({
     canDeleteSuggestions = () => false
 }) {
     let renderToken = 0;
-    let visibleSongLimit = 100;
-    let previousSearchTerm = null;
 
     function syncSongLoadingSpinner(item) {
         const cover = item.querySelector('.song-cover-loading');
@@ -71,10 +69,6 @@ export function createSongListRenderer({
         const scrollContainer = listElement.parentElement;
         const preservedScrollTop = scrollContainer?.scrollTop ?? 0;
         const searchTerm = searchInput?.value.trim().toLocaleLowerCase() || '';
-        if (searchTerm !== previousSearchTerm) {
-            visibleSongLimit = 100;
-            previousSearchTerm = searchTerm;
-        }
         const matchingPendingSongs = [...getPendingSongs()].reverse()
             .filter(song => !searchTerm
                 || `${song.name || ''} ${song.artist || ''}`.toLocaleLowerCase().includes(searchTerm));
@@ -86,14 +80,13 @@ export function createSongListRenderer({
             ...matchingPendingSongs.map(song => ({ pendingSong: song })),
             ...matchingSongs.map(song => ({ ...song, pendingSong: null }))
         ];
-        const renderedSongLimit = Math.min(visibleSongLimit, matchingEntries.length);
         let songIndex = 0;
         const renderedSongs = document.createDocumentFragment();
 
         const renderSongBatch = () => {
             if (activeRenderToken !== renderToken) return;
             const songsFragment = document.createDocumentFragment();
-            const batchEnd = Math.min(songIndex + 50, renderedSongLimit);
+            const batchEnd = Math.min(songIndex + 50, matchingEntries.length);
 
             for (; songIndex < batchEnd; songIndex += 1) {
                 const { track, index, pendingSong } = matchingEntries[songIndex];
@@ -163,7 +156,7 @@ export function createSongListRenderer({
             }
             renderedSongs.appendChild(songsFragment);
 
-            if (songIndex < renderedSongLimit) {
+            if (songIndex < matchingEntries.length) {
                 requestAnimationFrame(renderSongBatch);
                 return;
             }
@@ -173,20 +166,6 @@ export function createSongListRenderer({
                 emptySongItem.className = 'all-songs-empty';
                 emptySongItem.textContent = 'canción inexistente';
                 renderedSongs.appendChild(emptySongItem);
-            }
-
-            if (matchingEntries.length > renderedSongLimit) {
-                const loadMoreItem = document.createElement('li');
-                loadMoreItem.className = 'all-songs-load-more';
-                const loadMoreButton = document.createElement('button');
-                loadMoreButton.type = 'button';
-                loadMoreButton.textContent = `Mostrar ${Math.min(100, matchingEntries.length - renderedSongLimit)} canciones más`;
-                loadMoreButton.addEventListener('click', () => {
-                    visibleSongLimit += 100;
-                    renderAllSongs();
-                });
-                loadMoreItem.appendChild(loadMoreButton);
-                renderedSongs.appendChild(loadMoreItem);
             }
 
             if (!searchTerm) {

@@ -410,7 +410,6 @@ async function getSpotifyAccessToken(user, forceRefresh = false) {
 const SPOTIFY_TRACKS_PER_PAGE = 1000;
 const SPOTIFY_API_PAGE_SIZE = 50;
 const SPOTIFY_API_PAGES_PER_BATCH = 5;
-const SPOTIFY_PLAYLISTS_PER_PAGE = 50;
 const SPOTIFY_PLAYLIST_TRACKS_MAX = 5000;
 const SPOTIFY_PLAYLIST_SCOPES = ['playlist-read-private', 'playlist-read-collaborative'];
 const SPOTIFY_REQUIRED_SCOPES = [
@@ -2308,7 +2307,7 @@ app.post('/api/users/status', async (req, res) => {
         const isNewSong = String(previousUser?.lastPlayed?.songId || '') !== String(lastPlayed.songId || '');
         const playbackColor = typeof lastPlayed.color === 'string' && /^#[0-9a-f]{6}$/i.test(lastPlayed.color)
           ? lastPlayed.color
-          : '#ff8a00';
+          : '#ffffff';
         updateData.lastPlayed = {
           ...lastPlayed,
           queueTitle: typeof lastPlayed.queueTitle === 'string'
@@ -2814,61 +2813,7 @@ app.get('/api/messages/:userId/:friendId', async (req, res) => {
         { sender: friendId, receiver: userId }
       ]
     };
-    const paginationRequested = req.query.limit !== undefined
-      || req.query.afterTimestamp !== undefined
-      || req.query.beforeTimestamp !== undefined;
-    let messages;
-    let hasOlder = false;
-    if (!paginationRequested) {
-      messages = await Message.find(conversationFilter).sort({ timestamp: 1, _id: 1 }).lean();
-    } else {
-      const limitInput = req.query.limit === undefined ? 100 : Number(req.query.limit);
-      if (!Number.isInteger(limitInput) || limitInput < 1) {
-        return res.status(400).json({ error: 'El límite de mensajes no es válido.' });
-      }
-      const limit = Math.min(200, limitInput);
-      const afterTimestamp = req.query.afterTimestamp;
-      const afterId = req.query.afterId;
-      const beforeTimestamp = req.query.beforeTimestamp;
-      const beforeId = req.query.beforeId;
-      if (
-        (afterTimestamp !== undefined && beforeTimestamp !== undefined)
-        || ((afterTimestamp === undefined) !== (afterId === undefined))
-        || ((beforeTimestamp === undefined) !== (beforeId === undefined))
-      ) {
-        return res.status(400).json({ error: 'El cursor de mensajes está incompleto.' });
-      }
-      const cursorTimestamp = afterTimestamp ?? beforeTimestamp;
-      const cursorId = afterId ?? beforeId;
-      let cursorFilter = null;
-      if (cursorTimestamp !== undefined) {
-        const timestamp = new Date(String(cursorTimestamp));
-        if (!Number.isFinite(timestamp.getTime()) || !isValidObjectId(String(cursorId))) {
-          return res.status(400).json({ error: 'El cursor de mensajes no es válido.' });
-        }
-        const after = afterTimestamp !== undefined;
-        cursorFilter = {
-          $or: [
-            { timestamp: { [after ? '$gt' : '$lt']: timestamp } },
-            { timestamp, _id: { [after ? '$gt' : '$lt']: String(cursorId) } }
-          ]
-        };
-      }
-      const filter = cursorFilter
-        ? { $and: [conversationFilter, cursorFilter] }
-        : conversationFilter;
-      const isBeforePage = beforeTimestamp !== undefined;
-      const sortOrder = isBeforePage || cursorTimestamp === undefined ? -1 : 1;
-      const page = await Message.find(filter)
-        .sort({ timestamp: sortOrder, _id: sortOrder })
-        .limit(limit + 1)
-        .lean();
-      hasOlder = isBeforePage || cursorTimestamp === undefined
-        ? page.length > limit
-        : false;
-      messages = page.slice(0, limit);
-      if (sortOrder < 0) messages.reverse();
-    }
+    const messages = await Message.find(conversationFilter).sort({ timestamp: 1, _id: 1 }).lean();
     const readResult = await Message.updateMany(
       { receiver: userId, sender: friendId, readAt: { $exists: false } },
       { $set: { readAt: new Date() } }
@@ -2876,16 +2821,7 @@ app.get('/api/messages/:userId/:friendId', async (req, res) => {
     if (readResult.modifiedCount) {
       realtimeIo?.to(`user:${friendId}`).emit('messagesRead', { readerId: userId });
     }
-    if (!paginationRequested) return res.json(messages);
-    const cursorFor = message => message
-      ? { timestamp: message.timestamp, id: String(message._id) }
-      : null;
-    res.json({
-      messages,
-      hasOlder,
-      olderCursor: cursorFor(messages[0]),
-      afterCursor: cursorFor(messages[messages.length - 1])
-    });
+    res.json(messages);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -2943,7 +2879,7 @@ app.get('/api/notifications/:userId', async (req, res) => {
     const notifications = await Message.find({
       receiver: req.params.userId,
       readAt: { $exists: false }
-    }).sort({ timestamp: -1 }).limit(100).lean();
+    }).sort({ timestamp: -1 }).lean();
     res.json(notifications);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -3238,15 +3174,20 @@ app.get('/api/spotify/playlists', async (req, res) => {
     if (!SPOTIFY_PLAYLIST_SCOPES.every(scope => user?.spotify?.scopes?.includes(scope))) {
       return res.status(403).json({ error: 'Actualiza los permisos de Spotify para importar playlists.' });
     }
-    const offset = Number.parseInt(req.query.offset, 10) || 0;
-    if (offset < 0 || offset > 100_000 || offset % SPOTIFY_PLAYLISTS_PER_PAGE !== 0) {
-      return res.status(400).json({ error: 'La posición de la lista de playlists de Spotify no es válida.' });
+    const spotifyPlaylists = [];
+    let total = 0;
+    let offset = 0;
+    while (true) {
+      const response = await requestSpotifyApi(req.user, 'me/playlists', {
+        limit: SPOTIFY_API_PAGE_SIZE,
+        offset
+      });
+      const page = Array.isArray(response.data.items) ? response.data.items : [];
+      total = Math.max(total, Number(response.data.total) || 0);
+      spotifyPlaylists.push(...page);
+      if (!response.data.next || !page.length) break;
+      offset += page.length;
     }
-    const response = await requestSpotifyApi(req.user, 'me/playlists', {
-      limit: SPOTIFY_PLAYLISTS_PER_PAGE,
-      offset
-    });
-    const spotifyPlaylists = Array.isArray(response.data.items) ? response.data.items : [];
     const linkedPlaylists = await Playlist.find({
       spotifyPlaylistId: { $in: spotifyPlaylists.map(item => item.id).filter(Boolean) },
       $or: [{ userId: req.user._id }, { sharedWith: req.user._id }]
@@ -3276,9 +3217,7 @@ app.get('/api/spotify/playlists', async (req, res) => {
           checkedAt: linked?.spotifyCheckedAt || null
         };
       }),
-      total: Math.max(0, Number(response.data.total) || 0),
-      hasMore: Boolean(response.data.next),
-      nextOffset: offset + spotifyPlaylists.length
+      total
     });
   } catch (error) {
     const statusCode = error.statusCode || (error.response ? 502 : 500);

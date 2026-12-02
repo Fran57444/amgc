@@ -721,7 +721,6 @@ function App() {
               <div className="spotify-likes-toolbar">
                 <button id="spotify-playlist-connect-button" className="modal-btn-text" type="button">Conectar Spotify</button>
                 <button id="spotify-playlist-load-button" className="modal-btn-text" type="button" hidden>Cargar playlists</button>
-                <button id="spotify-playlist-more-button" className="modal-btn-text" type="button" hidden>Cargar más</button>
               </div>
               <ul id="spotify-playlist-list" className="spotify-likes-list"></ul>
             </section>

@@ -401,13 +401,7 @@ input, textarea, select {
 #queue-list { list-style: none; margin: 0; padding: 10px 0; overflow-y: auto; max-height: 270px; }
 #queue-list::-webkit-scrollbar { width: 5px; }
 #queue-list::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); border-radius: 5px; }
-.queue-load-more { display: flex; justify-content: center; padding: 10px 15px; }
-.queue-load-more button { border: 1px solid rgba(255,255,255,0.16); border-radius: 999px; padding: 7px 14px; background: rgba(255,255,255,0.06); color: rgba(255,255,255,0.85); cursor: pointer; }
-.queue-load-more button:hover { background: rgba(255,255,255,0.12); }
 #all-songs-list.is-filtering { opacity: 0.65; pointer-events: none; }
-.all-songs-load-more { grid-column: 1 / -1; display: flex; justify-content: center; padding: 14px; list-style: none; }
-.all-songs-load-more button { border: 1px solid rgba(255,255,255,0.16); border-radius: 999px; padding: 8px 16px; background: rgba(255,255,255,0.06); color: rgba(255,255,255,0.85); cursor: pointer; }
-.all-songs-load-more button:hover { background: rgba(255,255,255,0.12); }
 .queue-header { padding: 10px 15px 5px 15px; font-size: 0.8rem; font-weight: 700; color: rgba(255,255,255,0.9); text-transform: uppercase; letter-spacing: 1px; }
 .queue-jam-controls { display: flex; align-items: center; justify-content: flex-end; padding: 4px 10px 6px; border-bottom: 1px solid rgba(255,255,255,.09); }
 .queue-jam-controls[hidden] { display: none; }
@@ -906,9 +900,6 @@ input, textarea, select {
     align-items: center; gap: 15px; cursor: pointer; touch-action: pan-y; transition: background 0.2s ease;
 }
 .playlist-track-row:hover { background: rgba(255,255,255,0.1); }
-.playlist-load-more { display: flex; justify-content: center; padding: 14px; list-style: none; }
-.playlist-load-more button { border: 1px solid rgba(255,255,255,0.16); border-radius: 999px; padding: 8px 16px; background: rgba(255,255,255,0.06); color: rgba(255,255,255,0.85); cursor: pointer; }
-.playlist-load-more button:hover { background: rgba(255,255,255,0.12); }
 .playlist-track-row > * { min-width: 0; }
 .playlist-track-row img.item-cover, .all-songs-item img.item-cover { width: 40px; height: 40px; border-radius: 4px; object-fit: cover; }
 .song-cover-loading { position: relative; display: inline-flex; width: 40px; height: 40px; flex: 0 0 40px; align-items: center; justify-content: center; }
@@ -1405,8 +1396,6 @@ img.no-image { font-size: 0.65rem; object-fit: none; }
 .friend-status-dot.offline { background: #858585; box-shadow: 0 0 8px rgba(133,133,133,0.3); }
 
 .chat-messages { background: rgba(0,0,0,0.18); min-height: 180px; padding-top: 16px; }
-.chat-load-older { align-self: center; border: 1px solid rgba(255,255,255,0.16); border-radius: 999px; padding: 7px 14px; background: rgba(255,255,255,0.06); color: rgba(255,255,255,0.8); cursor: pointer; }
-.chat-load-older:disabled { opacity: 0.6; cursor: wait; }
 .chat-message { align-items: flex-start; justify-content: flex-start; background: rgba(255,255,255,0.04); border-radius: 12px; }
 .chat-message.self { margin-left: auto; max-width: 80%; align-items: flex-end; }
 .chat-message.self .chat-message-body { background: rgba(255,138,0,0.12); border-color: rgba(255,138,0,0.2); }

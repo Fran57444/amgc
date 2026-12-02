@@ -264,7 +264,11 @@ export function initMusicPlayer() {
         else if (isPlaylistViewMode && activePlaylistId) openPlaylistView(activePlaylistId);
         renderQueue({ syncAccount: false, syncShared: false });
         const currentTrack = getCurrentTrack();
-        if (currentTrack) bottomBarCover.src = getSongCover(currentTrack) || '/img/vinculo.png';
+        if (currentTrack) {
+            const cover = getSongCover(currentTrack);
+            if (cover) bottomBarCover.src = cover;
+            else bottomBarCover.removeAttribute('src');
+        }
     };
     let realtimeConnectedBefore = false;
     let skipNextRealtimeReconciliation = false;
@@ -954,7 +958,6 @@ export function initMusicPlayer() {
     const spotifyPlaylistImportStatus = document.getElementById('spotify-playlist-import-status');
     const spotifyPlaylistConnectButton = document.getElementById('spotify-playlist-connect-button');
     const spotifyPlaylistsLoadButton = document.getElementById('spotify-playlist-load-button');
-    const spotifyPlaylistsMoreButton = document.getElementById('spotify-playlist-more-button');
     const spotifyPlaylistsList = document.getElementById('spotify-playlist-list');
     const inputSeekSeconds = document.getElementById("input-seek-seconds");
     const inputMaxVolume = document.getElementById("input-max-volume");
@@ -1002,8 +1005,6 @@ export function initMusicPlayer() {
     let spotifyHasMore = false;
     let spotifyLikedTracksLoaded = false;
     let spotifyPlaylists = [];
-    let spotifyPlaylistsNextOffset = 0;
-    let spotifyPlaylistsHasMore = false;
     let spotifyPlaylistsLoaded = false;
     const spotifyPlaylistSyncs = new Set();
     let spotifyApiAccessToken = '';
@@ -1326,10 +1327,6 @@ export function initMusicPlayer() {
     let localChatMessages = [];
     let serverChatMessages = [];
     let lastChatMessageOrderTime = 0;
-    let chatOlderCursor = null;
-    let chatAfterCursor = null;
-    let chatHasOlderMessages = false;
-    let chatOlderPageLoading = false;
     const chatMessageDisplayTimes = new Map();
     const chatSendQueues = new Map();
     let chatMessagesRequestSequence = 0;
@@ -1391,17 +1388,21 @@ export function initMusicPlayer() {
         if (!playback) return getCurrentTrack();
         const songId = String(playback.songId || '');
         const track = findRemotePlaybackTrack();
-        const playbackColor = typeof playback.color === 'string' && CSS.supports('color', playback.color)
-            ? playback.color
-            : track?.color;
         return {
             ...(track || {}),
             _id: songId || track?._id,
             name: playback.songName || track?.name || '',
             artist: playback.artist || track?.artist || '',
             cover: getPlaybackCover(playback, track),
-            color: playbackColor || '#151515'
+            color: getPlaybackTrackColor(playback, track)
         };
+    }
+
+    function getPlaybackTrackColor(playback, track) {
+        const trackColor = safeColor(track?.color, '');
+        const playbackColor = safeColor(playback?.color, '');
+        if (playbackColor && playbackColor.toLowerCase() !== '#ff8a00') return playbackColor;
+        return trackColor || '#ffffff';
     }
 
     function getPlaybackCover(playback, fallbackTrack = null) {
@@ -1416,7 +1417,7 @@ export function initMusicPlayer() {
             && !/^(?:blob|file|filesystem|capacitor|content):/i.test(libraryCover)) {
             return libraryCover;
         }
-        return getSongCover(track) || '/img/vinculo.png';
+        return getSongCover(track) || '';
     }
 
     function findRemotePlaybackTrack() {
@@ -3487,11 +3488,13 @@ export function initMusicPlayer() {
             updatePlaybackDevicePickerIcons();
             const localTrack = getCurrentTrack();
             if (localTrack) {
-                bottomBar.style.setProperty('--track-color', safeColor(localTrack.color));
+                bottomBar.style.setProperty('--track-color', safeColor(localTrack.color, '#ffffff'));
                 updateVolumeSliderUI(currentVolume);
                 trackNameEl.textContent = localTrack.name || '';
                 trackArtistEl.textContent = localTrack.artist || '';
-                bottomBarCover.src = getSongCover(localTrack);
+                const localCover = getSongCover(localTrack);
+                if (localCover) bottomBarCover.src = localCover;
+                else bottomBarCover.removeAttribute('src');
                 trackDurationEl.textContent = formatTrackTime(Number(audio.duration) || Number(localTrack.duration) || 0);
                 if (progressBar) {
                     const duration = Number(audio.duration) || 0;
@@ -3514,14 +3517,16 @@ export function initMusicPlayer() {
         sharedPlaybackTitleText.textContent = playback.songName || '';
         sharedPlaybackArtist.textContent = playback.artist || '';
         const playbackCover = getPlaybackCover(playback);
-        sharedPlaybackCover.src = playbackCover;
-        bottomBar.style.setProperty('--track-color', safeColor(playback.color));
+        if (playbackCover) sharedPlaybackCover.src = playbackCover;
+        else sharedPlaybackCover.removeAttribute('src');
+        bottomBar.style.setProperty('--track-color', getPlaybackTrackColor(playback, findRemotePlaybackTrack()));
         updateVolumeSliderUI(currentVolume);
         sharedPlaybackProgressFill.style.width = `${progress}%`;
         sharedPlaybackTimeLabel.textContent = `${formatTrackTime(currentTime)} / ${formatTrackTime(duration)}`;
         trackNameEl.textContent = playback.songName || '';
         trackArtistEl.textContent = playback.artist || '';
-        bottomBarCover.src = playbackCover;
+        if (playbackCover) bottomBarCover.src = playbackCover;
+        else bottomBarCover.removeAttribute('src');
         trackDurationEl.textContent = formatTrackTime(duration);
         if (progressBar) progressBar.style.width = `${progress}%`;
         updateTrackDurationLabel(currentTime, duration);
@@ -3730,7 +3735,7 @@ export function initMusicPlayer() {
             songName: track.name,
             artist: track.artist || '',
             cover: track.cover || '',
-            color: track.color || '#ff8a00',
+            color: safeColor(track.color, '#ffffff'),
             currentTime: Number.isFinite(audio.currentTime) ? audio.currentTime : sharedPlaybackTime,
             duration: Number.isFinite(audio.duration) && audio.duration > 0
                 ? audio.duration
@@ -4309,21 +4314,6 @@ export function initMusicPlayer() {
                 `;
             }).join('')
             : '<div class="chat-message">Todavía no hay mensajes.</div>';
-        if (chatHasOlderMessages) {
-            const loadOlderButton = document.createElement('button');
-            loadOlderButton.type = 'button';
-            loadOlderButton.className = 'chat-load-older';
-            loadOlderButton.textContent = chatOlderPageLoading ? 'Cargando…' : 'Cargar mensajes anteriores';
-            loadOlderButton.disabled = chatOlderPageLoading;
-            loadOlderButton.addEventListener('click', () => {
-                void loadChatMessages(false, {
-                    older: true,
-                    previousScrollTop: chatMessages.scrollTop,
-                    previousScrollHeight: chatMessages.scrollHeight
-                });
-            });
-            chatMessages.prepend(loadOlderButton);
-        }
         if (forceScrollToBottom || wasNearBottom) scrollChatToBottom();
         else chatMessages.scrollTop = previousScrollTop;
         chatMessages.querySelectorAll('[data-invitation-action]').forEach(button => {
@@ -4339,7 +4329,7 @@ export function initMusicPlayer() {
                     const result = await response.json().catch(() => null);
                     if (!response.ok) throw new Error(result?.error || 'No se pudo responder la invitación');
                     await loadPlaylists();
-                    await loadChatMessages(false, { refresh: true });
+                    await loadChatMessages(false);
                 } catch (error) {
                     button.disabled = false;
                     showToast(error.message || 'No se pudo responder la invitación', true);
@@ -4348,59 +4338,20 @@ export function initMusicPlayer() {
         });
     }
 
-    async function loadChatMessages(forceScrollToBottom = false, { older = false, refresh = false, previousScrollTop = 0, previousScrollHeight = 0 } = {}) {
+    async function loadChatMessages(forceScrollToBottom = false) {
         const user = getStoredUser();
         const friendId = activeChatFriendId;
         if (!user || !friendId || !chatMessages) return;
-        if ((chatOlderPageLoading && !older) || (older && !chatOlderCursor)) return;
-        if (older) chatOlderPageLoading = true;
         const requestSequence = ++chatMessagesRequestSequence;
         if (offlineOnly || !navigator.onLine) {
             chatMessages.textContent = 'Los mensajes estarán disponibles cuando vuelvas a conectarte.';
-            if (older) chatOlderPageLoading = false;
             return;
         }
         try {
-            const query = new URLSearchParams({ limit: '100' });
-            if (older) {
-                query.set('beforeTimestamp', new Date(chatOlderCursor.timestamp).toISOString());
-                query.set('beforeId', String(chatOlderCursor.id));
-            } else if (chatAfterCursor && !refresh) {
-                query.set('afterTimestamp', new Date(chatAfterCursor.timestamp).toISOString());
-                query.set('afterId', String(chatAfterCursor.id));
-            }
-            const result = await fetchJsonWithRetry(
-                `${API_URL}/messages/${user._id}/${friendId}?${query.toString()}`
-            );
+            const messages = await fetchJsonWithRetry(`${API_URL}/messages/${user._id}/${friendId}`);
             if (requestSequence !== chatMessagesRequestSequence || String(activeChatFriendId) !== String(friendId)) return;
-            const page = Array.isArray(result)
-                ? { messages: result, hasOlder: false, olderCursor: null, afterCursor: null }
-                : result;
-            if (!Array.isArray(page?.messages)) throw new Error('La respuesta del historial del chat no es válida.');
-            const messages = page.messages;
-            const wasInitialLoad = !chatAfterCursor || refresh;
-            if (older) {
-                const seenIds = new Set(serverChatMessages.map(message => String(message._id)));
-                serverChatMessages = [
-                    ...messages.filter(message => !seenIds.has(String(message._id))),
-                    ...serverChatMessages
-                ];
-                chatOlderCursor = page.olderCursor;
-                chatHasOlderMessages = Boolean(page.hasOlder);
-                chatOlderPageLoading = false;
-            } else if (wasInitialLoad) {
-                serverChatMessages = messages;
-                chatOlderCursor = page.olderCursor;
-                chatHasOlderMessages = Boolean(page.hasOlder);
-            } else if (messages.length) {
-                const seenIds = new Set(serverChatMessages.map(message => String(message._id)));
-                serverChatMessages = [
-                    ...serverChatMessages,
-                    ...messages.filter(message => !seenIds.has(String(message._id)))
-                ];
-            }
-            if (page.afterCursor) chatAfterCursor = page.afterCursor;
-            if (!messages.length && !older && !wasInitialLoad) return;
+            if (!Array.isArray(messages)) throw new Error('La respuesta del historial del chat no es válida.');
+            serverChatMessages = messages;
             refreshChatNotifications();
             const serverClientIds = new Set(serverChatMessages.map(message => String(message.clientId || '')).filter(Boolean));
             const serverKeys = new Set(serverChatMessages.map(message => `${message.content}|${message.sender}`));
@@ -4411,22 +4362,8 @@ export function initMusicPlayer() {
             ));
             saveLocalChatMessages(user._id, activeChatFriendId);
             renderChatMessages(serverChatMessages, user, forceScrollToBottom);
-            if (older) {
-                chatMessages.scrollTop = previousScrollTop
-                    + Math.max(0, chatMessages.scrollHeight - previousScrollHeight);
-            }
         } catch (e) {
             console.warn('No se pudieron cargar los mensajes del chat.', e);
-            if (older) showToast(e.message || 'No se pudieron cargar los mensajes anteriores.', true);
-        } finally {
-            if (older) {
-                chatOlderPageLoading = false;
-                const loadOlderButton = chatMessages.querySelector('.chat-load-older');
-                if (loadOlderButton) {
-                    loadOlderButton.disabled = false;
-                    loadOlderButton.textContent = 'Cargar mensajes anteriores';
-                }
-            }
         }
     }
 
@@ -4444,10 +4381,6 @@ export function initMusicPlayer() {
         }
         localChatMessages = readLocalChatMessages(getStoredUser()?._id, friendId);
         serverChatMessages = [];
-        chatOlderCursor = null;
-        chatAfterCursor = null;
-        chatHasOlderMessages = false;
-        chatOlderPageLoading = false;
         localStorage.setItem(`amgc-chat-read-${friendId}`, new Date().toISOString());
         if (chatTitle) chatTitle.textContent = `${activeChatFriendName}`;
         if (chatTitleStatus) {
@@ -4475,10 +4408,6 @@ export function initMusicPlayer() {
         if (btnChatBack) btnChatBack.hidden = true;
         if (chatHeaderAvatar) chatHeaderAvatar.hidden = true;
         activeChatFriendId = null;
-        chatOlderCursor = null;
-        chatAfterCursor = null;
-        chatHasOlderMessages = false;
-        chatOlderPageLoading = false;
         if (chatPollTimer) {
             clearInterval(chatPollTimer);
             chatPollTimer = null;
@@ -4781,7 +4710,7 @@ export function initMusicPlayer() {
         });
         socket.off('messageUpdated').on('messageUpdated', () => {
             refreshChatNotifications();
-            if (activeChatFriendId) loadChatMessages(false, { refresh: true });
+            if (activeChatFriendId) loadChatMessages(false);
         });
         socket.off('messagesRead').on('messagesRead', ({ readerId } = {}) => {
             if (activeChatFriendId && String(activeChatFriendId) === String(readerId)) {
@@ -6802,7 +6731,6 @@ export function initMusicPlayer() {
 
     let popupTimeout = null;
     let isQueueOpen = false;
-    let queueVisibleTrackLimit = 100;
     let isShuffle = false;
     let isRepeatOne = false;
     let currentVolume = 1;
@@ -6828,7 +6756,6 @@ export function initMusicPlayer() {
     
     let editingPlaylistId = null;
     let activePlaylistId = null;
-    let playlistVisibleTrackLimit = 100;
     let trackToAddIndex = null;
     let editingTrackIndex = null;
     let editingTrackId = null;
@@ -10001,11 +9928,6 @@ export function initMusicPlayer() {
                 ? 'Actualizar playlists'
                 : 'Cargar playlists';
         }
-        if (spotifyPlaylistsMoreButton) {
-            spotifyPlaylistsMoreButton.hidden = !spotifyIsConnected
-                || !spotifyPlaylistScopesGranted
-                || !spotifyPlaylistsHasMore;
-        }
         if (!spotifyIsConnected) {
             spotifyPlaylistImportStatus.textContent = 'Conecta Spotify para importar una playlist vinculada.';
         } else if (!spotifyRequiredScopesGranted) {
@@ -10332,32 +10254,26 @@ export function initMusicPlayer() {
         });
     }
 
-    async function loadSpotifyPlaylists(append = false) {
+    async function loadSpotifyPlaylists() {
         if (!spotifyIsConnected || !spotifyPlaylistScopesGranted || !spotifyPlaylistImportStatus) return;
-        const offset = append ? spotifyPlaylistsNextOffset : 0;
         if (spotifyPlaylistsLoadButton) spotifyPlaylistsLoadButton.disabled = true;
-        if (spotifyPlaylistsMoreButton) spotifyPlaylistsMoreButton.disabled = true;
-        spotifyPlaylistImportStatus.textContent = append ? 'Cargando más playlists...' : 'Cargando playlists de Spotify...';
+        spotifyPlaylistImportStatus.textContent = 'Cargando playlists de Spotify...';
         try {
-            const response = await apiFetch(`${API_URL}/spotify/playlists?offset=${offset}`);
+            const response = await apiFetch(`${API_URL}/spotify/playlists`);
             const result = await response.json().catch(() => null);
             if (!response.ok) throw new Error(result?.error || 'No se pudieron cargar las playlists.');
             const rows = Array.isArray(result?.playlists) ? result.playlists : [];
-            spotifyPlaylists = append ? [...spotifyPlaylists, ...rows] : rows;
-            spotifyPlaylistsNextOffset = Number(result.nextOffset) || offset;
-            spotifyPlaylistsHasMore = result.hasMore === true;
+            spotifyPlaylists = rows;
             spotifyPlaylistsLoaded = true;
             renderSpotifyPlaylists();
-            spotifyPlaylistImportStatus.textContent = `${spotifyPlaylists.length} de ${Number(result.total) || 0} playlists cargadas.`;
-            if (spotifyPlaylistsMoreButton) spotifyPlaylistsMoreButton.hidden = !spotifyPlaylistsHasMore;
-            if (spotifyPlaylistsLoadButton) spotifyPlaylistsLoadButton.hidden = spotifyPlaylistsHasMore || spotifyPlaylists.length > 0;
+            spotifyPlaylistImportStatus.textContent = `${spotifyPlaylists.length} playlists cargadas.`;
+            if (spotifyPlaylistsLoadButton) spotifyPlaylistsLoadButton.hidden = spotifyPlaylists.length > 0;
         } catch (error) {
             console.error('No se pudieron cargar las playlists de Spotify.', error);
             spotifyPlaylistImportStatus.textContent = error.message || 'No se pudieron cargar las playlists de Spotify.';
             showToast(spotifyPlaylistImportStatus.textContent, true);
         } finally {
             if (spotifyPlaylistsLoadButton) spotifyPlaylistsLoadButton.disabled = false;
-            if (spotifyPlaylistsMoreButton) spotifyPlaylistsMoreButton.disabled = false;
         }
     }
 
@@ -10387,8 +10303,6 @@ export function initMusicPlayer() {
                 spotifyApiAccessTokenUserId = '';
                 spotifyApiAccessTokenRequest = null;
                 spotifyPlaylists = [];
-                spotifyPlaylistsNextOffset = 0;
-                spotifyPlaylistsHasMore = false;
                 spotifyPlaylistsLoaded = false;
                 spotifyPlaylistsList?.replaceChildren();
             }
@@ -10480,8 +10394,6 @@ export function initMusicPlayer() {
             spotifyHasMore = false;
             spotifyLikedTracksLoaded = false;
             spotifyPlaylists = [];
-            spotifyPlaylistsNextOffset = 0;
-            spotifyPlaylistsHasMore = false;
             spotifyPlaylistsLoaded = false;
             spotifyPlaylistsList?.replaceChildren();
             spotifyLikesList?.replaceChildren();
@@ -10498,7 +10410,6 @@ export function initMusicPlayer() {
             if (spotifyLikesStatus) spotifyLikesStatus.textContent = 'Spotify desconectado.';
             if (spotifyPlaylistImportStatus) spotifyPlaylistImportStatus.textContent = 'Spotify desconectado.';
             if (spotifyPlaylistsLoadButton) spotifyPlaylistsLoadButton.hidden = true;
-            if (spotifyPlaylistsMoreButton) spotifyPlaylistsMoreButton.hidden = true;
             updateSpotifyPlaylistImportForm();
         } catch (error) {
             console.error('No se pudo desconectar Spotify.', error);
@@ -10509,7 +10420,6 @@ export function initMusicPlayer() {
     });
     spotifyLikesSearch?.addEventListener('input', renderSpotifyLikedTracks);
     spotifyPlaylistsLoadButton?.addEventListener('click', () => loadSpotifyPlaylists());
-    spotifyPlaylistsMoreButton?.addEventListener('click', () => loadSpotifyPlaylists(true));
     spotifyLikesSection?.addEventListener('toggle', () => {
         if (spotifyLikesSection.open && spotifyIsConnected && !spotifyLikedTracksLoaded) {
             void loadSpotifyLikedTracks();
@@ -12200,7 +12110,6 @@ export function initMusicPlayer() {
     function openPlaylistView(id) {
         const pl = [...userPlaylists, ...(publicProfilePlaylists || [])].find(p => p.id === id);
         if (!pl) return;
-        if (activePlaylistId !== id) playlistVisibleTrackLimit = 100;
         const currentUser = getStoredUser();
         const isOwner = Boolean(currentUser?._id && String(pl.ownerId) === String(currentUser._id));
         const isSharedPlaylist = !isOwner && (pl.sharedWith || []).some(user => String(user?._id || user) === String(currentUser?._id));
@@ -12454,7 +12363,7 @@ export function initMusicPlayer() {
         }
         
         plViewTracks.replaceChildren();
-        playlistDisplayTracks.slice(0, playlistVisibleTrackLimit).forEach((trackItem, arrayIndex) => {
+        playlistDisplayTracks.forEach((trackItem, arrayIndex) => {
             const isSpotifyUnavailable = trackItem.spotifyUnavailable === true;
             if (isSpotifyUnavailable) {
                 const li = document.createElement('li');
@@ -12662,20 +12571,6 @@ export function initMusicPlayer() {
             queueGesture = setupQueueAddSwipe(li, track);
             plViewTracks.appendChild(li);
         });
-
-        if (playlistDisplayTracks.length > playlistVisibleTrackLimit) {
-            const loadMoreItem = document.createElement('li');
-            loadMoreItem.className = 'playlist-load-more';
-            const loadMoreButton = document.createElement('button');
-            loadMoreButton.type = 'button';
-            loadMoreButton.textContent = `Mostrar ${Math.min(100, playlistDisplayTracks.length - playlistVisibleTrackLimit)} canciones más`;
-            loadMoreButton.addEventListener('click', () => {
-                playlistVisibleTrackLimit += 100;
-                openPlaylistView(id);
-            });
-            loadMoreItem.appendChild(loadMoreButton);
-            plViewTracks.appendChild(loadMoreItem);
-        }
 
         if (
             isOwner
@@ -13227,7 +13122,7 @@ export function initMusicPlayer() {
             header.textContent = 'A continuación en la cola';
             queueList.appendChild(header);
 
-            displayedQueue.slice(0, queueVisibleTrackLimit).forEach(({ track, position }) => {
+            displayedQueue.forEach(({ track, position }) => {
                 const canManageQueue = hasAccountQueue
                     || (sharedQueueRole === 'follower' && sharedQueueJamActive)
                     || (!isFollowingPlayback() && sharedQueueRole !== 'follower');
@@ -13310,7 +13205,7 @@ export function initMusicPlayer() {
                 : queueName || 'GENERAL';
             queueList.appendChild(sourceHeader);
 
-            sourceIndices.slice(0, queueVisibleTrackLimit).forEach((origIndex, position) => {
+            sourceIndices.forEach((origIndex, position) => {
                 const track = playlist[origIndex];
                 if (!track) return;
                 const li = document.createElement('li');
@@ -13335,7 +13230,7 @@ export function initMusicPlayer() {
             sourceHeader.className = 'queue-header';
             sourceHeader.textContent = accountQueueName || 'GENERAL';
             queueList.appendChild(sourceHeader);
-            accountSourceTracks.slice(0, queueVisibleTrackLimit).forEach(track => {
+            accountSourceTracks.forEach(track => {
                 const li = document.createElement('li');
                 li.className = 'queue-source-item';
                 li.dataset.songId = String(track._id || track.id || '');
@@ -13367,7 +13262,7 @@ export function initMusicPlayer() {
                 ? 'JAM'
                 : sharedQueueHostQueueName || 'GENERAL';
             queueList.appendChild(sourceHeader);
-            sharedSourceTracks.slice(0, queueVisibleTrackLimit).forEach(track => {
+            sharedSourceTracks.forEach(track => {
                 const li = document.createElement('li');
                 li.className = 'queue-source-item';
                 li.dataset.songId = String(track._id || track.id || '');
@@ -13401,24 +13296,6 @@ export function initMusicPlayer() {
                 ? 'NO HAY CANCIONES PENDIENTES'
                 : 'NO HAY MÁS CANCIONES EN LA COLA';
             queueList.appendChild(emptyQueue);
-        }
-        if (
-            displayedQueue.length > queueVisibleTrackLimit
-            || sourceIndices.length > queueVisibleTrackLimit
-            || accountSourceTracks.length > queueVisibleTrackLimit
-            || sharedSourceTracks.length > queueVisibleTrackLimit
-        ) {
-            const loadMoreItem = document.createElement('li');
-            loadMoreItem.className = 'queue-load-more';
-            const loadMoreButton = document.createElement('button');
-            loadMoreButton.type = 'button';
-            loadMoreButton.textContent = 'Mostrar más canciones';
-            loadMoreButton.addEventListener('click', () => {
-                queueVisibleTrackLimit += 100;
-                renderQueue({ syncAccount: false, syncShared: false });
-            });
-            loadMoreItem.appendChild(loadMoreButton);
-            queueList.appendChild(loadMoreItem);
         }
         queueList.scrollTop = previousQueueScrollTop;
         if (syncShared) publishSharedQueueSnapshot();
@@ -13494,7 +13371,11 @@ export function initMusicPlayer() {
                 }
                 return;
             }
-            if (offlineOnly && !localUrl) {
+            if ((offlineModeEnabled || offlineOnly) && !localUrl && navigator.onLine) {
+                localUrl = await offlineMediaManager.downloadOfflineAudio(mediaKey, track.path || track.audioUrl);
+            }
+            if (sourceLoadToken !== audioSourceLoadToken) return;
+            if ((offlineOnly || (offlineModeEnabled && !navigator.onLine)) && !localUrl) {
                 throw new Error(`"${track.name}" no está descargada para reproducirse sin conexión.`);
             }
             const source = localUrl || track.path || track.audioUrl;
@@ -13564,9 +13445,10 @@ export function initMusicPlayer() {
         trackNameEl.textContent = track.name;
         trackArtistEl.textContent = track.artist;
         updateDiscordPresence();
-        bottomBar.style.setProperty('--track-color', safeColor(track.color));
+        bottomBar.style.setProperty('--track-color', safeColor(track.color, '#ffffff'));
         const trackCover = getSongCover(track);
-        bottomBarCover.src = trackCover;
+        if (trackCover) bottomBarCover.src = trackCover;
+        else bottomBarCover.removeAttribute('src');
         bottomBarCover.alt = trackCover ? '' : 'SIN IMG';
         bottomBarCover.classList.toggle('no-image', !trackCover);
         updateVolumeSliderUI(currentVolume); 
@@ -13582,7 +13464,8 @@ export function initMusicPlayer() {
 
     function showPlayerPopup(track) {
         const trackCover = getSongCover(track);
-        popupCover.src = trackCover;
+        if (trackCover) popupCover.src = trackCover;
+        else popupCover.removeAttribute('src');
         popupCover.alt = trackCover ? '' : 'SIN IMG';
         popupCover.classList.toggle('no-image', !trackCover);
         popupSongName.replaceChildren();
@@ -13592,7 +13475,7 @@ export function initMusicPlayer() {
         artistName.className = 'popup-artist';
         artistName.textContent = track.artist || '';
         popupSongName.append(songName, artistName);
-        playerPopup.style.setProperty('--track-color', safeColor(track.color));
+        playerPopup.style.setProperty('--track-color', safeColor(track.color, '#ffffff'));
         playerPopup.classList.add('active');
 
         if (popupTimeout) clearTimeout(popupTimeout);

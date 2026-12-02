@@ -84,6 +84,12 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
         return objectUrl;
     }
 
+    async function downloadOfflineAudio(key, sourceUrl) {
+        if (!getDriveFileId(sourceUrl)) return null;
+        await cacheRemoteResource(key, sourceUrl);
+        return getOfflineObjectUrl(key, sourceUrl);
+    }
+
     async function getOfflineImageUrl(resourceType, id, kind, key) {
         if (!(await getOfflineMedia(key))?.blob) return '';
         if (navigator.serviceWorker?.controller) {
@@ -174,6 +180,12 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
         return true;
     }
 
+    async function isOfflineResourceCached(key, resourceUrl) {
+        const record = await getOfflineMedia(key);
+        return Boolean(record?.blob
+            && sameMediaSource(record.sourceUrl, getOfflineResourceUrl(resourceUrl)));
+    }
+
     async function syncOfflineResources() {
         const initialState = getState();
         if (!initialState.enabled || initialState.offlineOnly
@@ -254,10 +266,21 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
                         try {
                             if (await cacheRemoteResource(key, url)) downloadedResourceCount += 1;
                         } catch (error) {
-                            failureCount += 1;
-                            if (!firstFailure) firstFailure = error.message;
-                            console.warn(`No se pudo guardar ${key} para uso offline.`, error);
-                            if (error.name === 'QuotaExceededError') storageFull = true;
+                            let savedAfterError = false;
+                            try {
+                                savedAfterError = await isOfflineResourceCached(key, url);
+                            } catch (verificationError) {
+                                console.error(`No se pudo verificar la caché offline de ${key}.`, verificationError);
+                            }
+                            if (savedAfterError) {
+                                downloadedResourceCount += 1;
+                                console.warn(`El recurso ${key} se guardó, pero falló una operación posterior.`, error);
+                            } else {
+                                failureCount += 1;
+                                if (!firstFailure) firstFailure = error.message;
+                                console.warn(`No se pudo guardar ${key} para uso offline.`, error);
+                                if (error.name === 'QuotaExceededError') storageFull = true;
+                            }
                         } finally {
                             cacheCompleted += 1;
                             updateStatus(
@@ -319,6 +342,7 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
 
     return {
         dispose,
+        downloadOfflineAudio,
         forgetObjectUrl,
         getOfflineAudioSongIds,
         getOfflineImageUrl,
