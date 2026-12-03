@@ -7734,15 +7734,24 @@ export function initMusicPlayer() {
     }
 
     function isCurrentAudioSource(track) {
-        if (!track || !audio.src || !track.path) return false;
+        const trackSource = track?.path || track?.audioUrl;
+        if (!track || !audio.src || !trackSource) return false;
         if (audio.src.startsWith('blob:')) {
             return activeAudioObjectUrlKey === `song:${track._id}:audio`;
         }
         try {
             return new URL(audio.src, window.location.href).href
-                === new URL(track.path, window.location.href).href;
+                === new URL(trackSource, window.location.href).href;
         } catch {
             return false;
+        }
+    }
+    function getSafeAudioSourceLabel(source) {
+        try {
+            const url = new URL(source, window.location.href);
+            return `${url.origin}${url.pathname}`;
+        } catch {
+            return String(source || '').split('?')[0];
         }
     }
     const resolveDiscordArtworkUrl = track => {
@@ -12877,10 +12886,11 @@ export function initMusicPlayer() {
             stopFollowingUnavailablePlayback('No se pudo cargar la canción que estás siguiendo.');
             return;
         }
+        const mediaErrorCode = audio.error?.code || 0;
         console.error('No se pudo cargar la canción actual.', {
             trackId: getTrackStorageId(currentTrack),
-            source: audio.currentSrc,
-            code: audio.error?.code,
+            source: getSafeAudioSourceLabel(audio.currentSrc || audio.src),
+            code: mediaErrorCode,
             message: audio.error?.message
         });
         const audioErrorMessages = {
@@ -12889,7 +12899,8 @@ export function initMusicPlayer() {
             3: 'El formato de audio no se pudo decodificar.',
             4: 'El servidor no ofrece un formato de audio compatible.'
         };
-        showToast(audioErrorMessages[audio.error?.code] || 'No se pudo cargar la canción.', true);
+        const errorMessage = audioErrorMessages[mediaErrorCode] || 'No se pudo cargar la canción.';
+        showToast(`${errorMessage} [MediaError ${mediaErrorCode || 'sin código'}; red ${audio.networkState}; datos ${audio.readyState}]`, true);
     });
 
     audio.addEventListener('waiting', () => {
@@ -13430,7 +13441,20 @@ export function initMusicPlayer() {
             if (shouldPlay) {
                 playbackPromise = audio.play().then(() => sourceLoadToken === audioSourceLoadToken).catch(error => {
                     if (sourceLoadToken !== audioSourceLoadToken || isExpectedAudioPlayInterruption(error)) return false;
-                    console.warn('No se pudo iniciar la reproducción.', error);
+                    const mediaErrorCode = audio.error?.code || 0;
+                    const diagnostic = {
+                        trackId: getTrackStorageId(track),
+                        source: getSafeAudioSourceLabel(audio.currentSrc || audio.src),
+                        errorName: error?.name || 'Error',
+                        errorMessage: error?.message || '',
+                        mediaErrorCode,
+                        networkState: audio.networkState,
+                        readyState: audio.readyState
+                    };
+                    console.error('Falló el inicio de la pista; se restaurará la reproducción anterior.', diagnostic);
+                    const detail = error?.message
+                        || (mediaErrorCode ? `error multimedia ${mediaErrorCode}` : 'error de reproducción');
+                    showToast(`No se pudo reproducir "${track.name}". ${detail} (${diagnostic.errorName}). Se conservó la canción anterior.`, true);
                     return false;
                 });
             }

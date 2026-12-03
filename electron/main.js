@@ -1103,6 +1103,11 @@ function createMainWindow() {
                 redirectURL: mediaUrl.href
             });
         }).catch(error => {
+            if (details.resourceType === 'media') {
+                console.error('El servicio multimedia local no está disponible; se cancela la reproducción para evitar una respuesta de descarga no reproducible.', error);
+                callback({ cancel: true });
+                return;
+            }
             const fallbackUrl = details.resourceType === 'image'
                 ? new URL('https://drive.google.com/thumbnail')
                 : new URL('https://drive.google.com/uc');
