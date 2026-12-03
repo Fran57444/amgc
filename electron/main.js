@@ -1066,13 +1066,27 @@ function createMainWindow() {
     updateTaskbarButtons(window, false);
 
     window.webContents.session.webRequest.onBeforeRequest({
-        urls: [`${legacyStorageOrigin}/*`]
+        urls: [
+            `${legacyStorageOrigin}/*`,
+            'https://drive.google.com/*',
+            'https://drive.usercontent.google.com/*',
+            'https://drive.googleusercontent.com/*'
+        ]
     }, (details, callback) => {
         if (legacyStorageMigrationWindow?.webContents.id === details.webContentsId) {
             callback({ cancel: details.resourceType !== 'mainFrame' });
             return;
         }
-        if (!details.url.startsWith(`${legacyStorageOrigin}/api/media/`)) {
+        const requestUrl = new URL(details.url);
+        const isLegacyMediaUrl = requestUrl.origin === legacyStorageOrigin
+            && requestUrl.pathname.startsWith('/api/media/');
+        const isDirectDriveMediaUrl = details.resourceType === 'media'
+            && [
+                'drive.google.com',
+                'drive.usercontent.google.com',
+                'drive.googleusercontent.com'
+            ].includes(requestUrl.hostname);
+        if (!isLegacyMediaUrl && !isDirectDriveMediaUrl) {
             callback({});
             return;
         }
@@ -1081,8 +1095,10 @@ function createMainWindow() {
             return;
         }
 
-        const requestUrl = new URL(details.url);
-        const fileId = requestUrl.pathname.split('/').pop();
+        const fileId = isLegacyMediaUrl
+            ? requestUrl.pathname.split('/').pop()
+            : requestUrl.searchParams.get('id')
+                || requestUrl.pathname.match(/\/d\/([\w-]+)/)?.[1];
         if (!/^[\w-]{25,}$/.test(fileId || '')) {
             callback({});
             return;
@@ -1094,7 +1110,9 @@ function createMainWindow() {
                 downloaderOrigin
             );
             mediaUrl.searchParams.set('key', desktopDownloadKey);
-            if (details.resourceType === 'image') mediaUrl.searchParams.set('thumbnail', '1');
+            if (isLegacyMediaUrl && details.resourceType === 'image') {
+                mediaUrl.searchParams.set('thumbnail', '1');
+            }
             if (details.resourceType === 'media'
                 || requestUrl.searchParams.get('amgcMediaType') === 'audio') {
                 mediaUrl.searchParams.set('mediaType', 'audio');
@@ -1103,8 +1121,10 @@ function createMainWindow() {
                 redirectURL: mediaUrl.href
             });
         }).catch(error => {
-            if (details.resourceType === 'media') {
-                console.error('El servicio multimedia local no está disponible; se cancela la reproducción para evitar una respuesta de descarga no reproducible.', error);
+            const isAudioRequest = details.resourceType === 'media'
+                || requestUrl.searchParams.get('amgcMediaType') === 'audio';
+            if (isAudioRequest) {
+                console.error('El servicio multimedia local no está disponible; se cancela la solicitud de audio para evitar una descarga directa no reproducible.', error);
                 callback({ cancel: true });
                 return;
             }

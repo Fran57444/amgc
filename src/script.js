@@ -14,6 +14,7 @@ import {
 import { createOfflineMediaManager } from './offlineMedia.js';
 import { createSongListRenderer } from './songList.js';
 import { getQueueAdvanceCount, isCurrentAccountQueuePlayRequest } from './playbackQueue.js';
+import { shouldRetryPendingPlaybackTakeover } from './playbackState.js';
 import { fetchSpotifyLikedTracksPage } from './spotifyClient.js';
 import {
     formatPlaybackRelativeTime,
@@ -218,6 +219,7 @@ export function initMusicPlayer() {
     let loadingTrackId = '';
     let offlineAudioSongIds = new Set();
     let renderAllSongs = () => {};
+    let pendingPlaybackTakeoverPromise = null;
     let pendingPlaybackTakeoverRetryTimer = null;
     let pendingPlaybackTakeoverRetryDelay = 30000;
     let pendingPlaybackTakeoverNotifiedSongId = '';
@@ -445,12 +447,8 @@ export function initMusicPlayer() {
         playbackOwnerConfirmed = false;
         accountQueueDeviceId = null;
         restoreAccountQueueCache();
-        socket.emit('playbackStateRequest', {
-            deviceId: playbackDeviceId,
-            deviceType: playbackDeviceType,
-            deviceName: await getDesktopDeviceNameForRegistration()
-        });
-        void resumePendingPlaybackTakeover();
+        const playbackSnapshot = requestPlaybackDeviceSnapshot();
+        void resumePendingPlaybackTakeover(playbackSnapshot);
         const isReconnect = realtimeConnectedBefore;
         realtimeConnectedBefore = true;
         void loadSongSuggestions(false);
@@ -1338,6 +1336,9 @@ export function initMusicPlayer() {
     let queueName = 'GENERAL';
     let playbackPlaylistId = null;
     let playlist = [];
+    let musicCatalogLoaded = false;
+    let musicCatalogSignature = null;
+    let musicCatalogUserId = '';
     let currentTrackIndex = 0;
     let currentTrackId = null;
     let generalQueueAnchorTrackId = null;
@@ -3042,7 +3043,58 @@ export function initMusicPlayer() {
         if (!playbackDevicePicker) return;
         playbackDevicePicker.hidden = !open;
         playbackDeviceTriggers.forEach(trigger => trigger.setAttribute('aria-expanded', String(open)));
-        if (open) renderPlaybackDevicePicker();
+        if (open) {
+            renderPlaybackDevicePicker();
+            requestPlaybackDeviceSnapshot();
+        }
+    }
+
+    function applyPlaybackDeviceSnapshot(userId, devices) {
+        if (
+            String(userId || '') !== String(getStoredUser()?._id || '')
+            || !Array.isArray(devices)
+        ) return;
+        connectedPlaybackDevices = devices.filter(device => (
+            typeof device?.deviceId === 'string'
+            && ['mobile', 'desktop', 'unknown'].includes(device.deviceType)
+        ));
+        updatePlaybackDevicePickerIcons();
+        renderPlaybackDevicePicker();
+        renderSharedPlaybackStatus();
+        syncAccountQueue();
+    }
+
+    function requestPlaybackDeviceSnapshot() {
+        if (!socket.connected) return Promise.resolve(null);
+        return getDesktopDeviceNameForRegistration().then(deviceName => {
+            if (!socket.connected) return null;
+            return new Promise(resolve => {
+                socket.timeout(15000).emit('playbackStateRequest', {
+                    deviceId: playbackDeviceId,
+                    deviceType: playbackDeviceType,
+                    deviceName
+                }, (timeoutError, response) => {
+                    if (timeoutError) {
+                        console.warn('El servidor no confirmó la sincronización de dispositivos a tiempo.');
+                        resolve(null);
+                        return;
+                    }
+                    if (response?.success !== true || !Array.isArray(response.devices)) {
+                        console.warn(response?.error || 'El servidor devolvió un estado de dispositivos no válido.');
+                        resolve(null);
+                        return;
+                    }
+                    if (response.playback?.songId) {
+                        handleOwnPlaybackUpdate({ userId: response.userId, playback: response.playback });
+                    }
+                    applyPlaybackDeviceSnapshot(response.userId, response.devices);
+                    resolve(response);
+                });
+            });
+        }).catch(error => {
+            console.warn('No se pudo actualizar la lista de dispositivos de reproducción.', error);
+            return null;
+        });
     }
 
     async function transferPlaybackToDevice(targetDeviceId) {
@@ -3349,7 +3401,8 @@ export function initMusicPlayer() {
         return true;
     }
 
-    async function resumePendingPlaybackTakeover() {
+    async function resumePendingPlaybackTakeover(snapshotPromise) {
+        if (pendingPlaybackTakeoverPromise) return pendingPlaybackTakeoverPromise;
         const requestedSongId = getPendingPlaybackTakeoverSongId();
         if (!requestedSongId || !socket.connected) return;
         const currentSongId = String(getCurrentTrack()?._id || getCurrentTrack()?.id || '');
@@ -3358,7 +3411,28 @@ export function initMusicPlayer() {
             return;
         }
         const endLoading = beginPlaybackRequestLoading();
-        try {
+        const takeover = (async () => {
+            const snapshot = await (snapshotPromise || requestPlaybackDeviceSnapshot());
+            if (!snapshot?.success) {
+                schedulePendingPlaybackTakeoverRetry();
+                return;
+            }
+            if (snapshot.playback?.transferPending === true) {
+                clearPendingPlaybackTakeover(requestedSongId);
+                handleOwnPlaybackUpdate({ userId: snapshot.userId, playback: snapshot.playback });
+                return;
+            }
+            if (!shouldRetryPendingPlaybackTakeover({
+                playback: snapshot.playback,
+                devices: snapshot.devices,
+                deviceId: playbackDeviceId
+            })) {
+                clearPendingPlaybackTakeover(requestedSongId);
+                if (snapshot.playback?.songId) {
+                    handleOwnPlaybackUpdate({ userId: snapshot.userId, playback: snapshot.playback });
+                }
+                return;
+            }
             const response = await requestPlaybackSocket('playbackTransferRequest', {
                 targetDeviceId: playbackDeviceId,
                 requestedSongId,
@@ -3371,9 +3445,12 @@ export function initMusicPlayer() {
                 pendingPlaybackTakeoverNotifiedSongId = requestedSongId;
                 schedulePendingPlaybackTakeoverRetry();
             }
-        } finally {
+        })().finally(() => {
             endLoading();
-        }
+            pendingPlaybackTakeoverPromise = null;
+        });
+        pendingPlaybackTakeoverPromise = takeover;
+        return takeover;
     }
 
     function schedulePendingPlaybackTakeoverRetry() {
@@ -4540,7 +4617,7 @@ export function initMusicPlayer() {
             if (!response.ok) throw new Error(`No se pudo actualizar la actividad (${response.status}).`);
             if (payload.lastPlayed?.countListeningDelta === false) suppressNextListeningDelta = false;
             if (payload.lastPlayed && !playbackOwnerConfirmed && socket.connected) {
-                socket.emit('playbackStateRequest', { deviceId: playbackDeviceId, deviceType: playbackDeviceType });
+                requestPlaybackDeviceSnapshot();
             }
         } catch (e) {
             console.warn(e);
@@ -4589,18 +4666,7 @@ export function initMusicPlayer() {
         };
         socket.off('playbackOwnerChanged').on('playbackOwnerChanged', handleOwnPlaybackUpdate);
         socket.off('playbackDevicesChanged').on('playbackDevicesChanged', ({ userId, devices } = {}) => {
-            if (
-                String(userId || '') !== String(getStoredUser()?._id || '')
-                || !Array.isArray(devices)
-            ) return;
-            connectedPlaybackDevices = devices.filter(device => (
-                typeof device?.deviceId === 'string'
-                && ['mobile', 'desktop', 'unknown'].includes(device.deviceType)
-            ));
-            updatePlaybackDevicePickerIcons();
-            renderPlaybackDevicePicker();
-            renderSharedPlaybackStatus();
-            syncAccountQueue();
+            applyPlaybackDeviceSnapshot(userId, devices);
         });
         socket.off('playbackTransferCommand').on('playbackTransferCommand', activateTransferredPlayback);
         socket.off('playbackControlCommand').on('playbackControlCommand', async (command = {}, acknowledge = () => {}) => {
@@ -4609,38 +4675,48 @@ export function initMusicPlayer() {
                 acknowledgeResult({ success: false, error: 'No hay una canción cargada en este dispositivo.' });
                 return;
             }
-            if (command.action === 'toggle') {
-                btnPlayPause.click();
-            } else if (command.action === 'next') {
-                btnNext.click();
-            } else if (command.action === 'previous') {
-                btnPrev.click();
-            } else if (command.action === 'seek' && Number.isFinite(Number(command.position))) {
-                const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Number.MAX_SAFE_INTEGER;
-                audio.currentTime = Math.min(duration, Math.max(0, Number(command.position)));
-                sharedPlaybackTime = audio.currentTime;
-                broadcastPlaybackState(true);
-                void updateUserStatus(true);
-            } else if (command.action === 'shuffle') {
-                btnShuffle.click();
-            } else if (command.action === 'repeat-one') {
-                toggleRepeatOne(true);
-            } else if (command.action === 'playTrack') {
-                const trackIndex = playlist.findIndex(track => String(track._id) === String(command.songId));
-                if (trackIndex < 0) {
-                    acknowledgeResult({ success: false, error: 'La canción solicitada no está disponible en esta biblioteca.' });
+            try {
+                sharedDevicePlayback = null;
+                if (sharedPlaybackClockTimer) clearInterval(sharedPlaybackClockTimer);
+                sharedPlaybackClockTimer = null;
+                if (command.action === 'toggle') {
+                    if (audio.paused) {
+                        currentTrackShouldAutoplay = true;
+                        await audio.play();
+                    } else {
+                        currentTrackShouldAutoplay = false;
+                        audio.pause();
+                    }
+                } else if (command.action === 'next') {
+                    if (!await playNextTrack()) throw new Error('No se pudo cambiar a la siguiente canción.');
+                } else if (command.action === 'previous') {
+                    if (!await playPreviousTrack()) throw new Error('No se pudo volver a la canción anterior.');
+                } else if (command.action === 'seek' && Number.isFinite(Number(command.position))) {
+                    const duration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : Number.MAX_SAFE_INTEGER;
+                    audio.currentTime = Math.min(duration, Math.max(0, Number(command.position)));
+                    sharedPlaybackTime = audio.currentTime;
+                    broadcastPlaybackState(true);
+                    void updateUserStatus(true);
+                } else if (command.action === 'shuffle') {
+                    btnShuffle.click();
+                } else if (command.action === 'repeat-one') {
+                    toggleRepeatOne(true);
+                } else if (command.action === 'playTrack') {
+                    const trackIndex = playlist.findIndex(track => String(track._id) === String(command.songId));
+                    if (trackIndex < 0) {
+                        throw new Error('La canción solicitada no está disponible en esta biblioteca.');
+                    }
+                    const loaded = await loadAndPlayTrack(trackIndex);
+                    if (!loaded) throw new Error('No se pudo iniciar la canción solicitada.');
+                } else {
+                    acknowledgeResult({ success: false, error: 'El control remoto solicitado no es válido.' });
                     return;
                 }
-                const loaded = await loadAndPlayTrack(trackIndex);
-                if (!loaded) {
-                    acknowledgeResult({ success: false, error: 'No se pudo iniciar la canción solicitada.' });
-                    return;
-                }
-            } else {
-                acknowledgeResult({ success: false, error: 'El control remoto solicitado no es válido.' });
-                return;
+                acknowledgeResult({ success: true });
+            } catch (error) {
+                console.error('No se pudo ejecutar el control de reproducción remoto.', error);
+                acknowledgeResult({ success: false, error: error.message || 'No se pudo controlar la reproducción.' });
             }
-            acknowledgeResult({ success: true });
         });
         socket.off('playbackHandoffRequest').on('playbackHandoffRequest', (request = {}, acknowledge = () => {}) => {
             const acknowledgeResult = typeof acknowledge === 'function' ? acknowledge : () => {};
@@ -4665,7 +4741,7 @@ export function initMusicPlayer() {
         socket.off('songChanged').on('songChanged', handleFriendPlayback);
         socket.off('playbackStatusChanged').on('playbackStatusChanged', handleFriendPlayback);
         if (socket.connected) {
-            socket.emit('playbackStateRequest', { deviceId: playbackDeviceId, deviceType: playbackDeviceType });
+            requestPlaybackDeviceSnapshot();
         }
         socket.off('playlistChanged').on('playlistChanged', ({ playlistId, deleted, changedBy } = {}) => {
             if (String(changedBy || '') === String(getStoredUser()?._id || '')) return;
@@ -6164,6 +6240,9 @@ export function initMusicPlayer() {
             offlineModeEnabled = false;
             musicDataRequestSequence += 1;
             playlistsRequestSequence += 1;
+            musicCatalogLoaded = false;
+            musicCatalogSignature = null;
+            musicCatalogUserId = '';
             audio.pause();
             audio.removeAttribute('src');
             audio.load();
@@ -7298,6 +7377,12 @@ export function initMusicPlayer() {
         const requestSequence = ++musicDataRequestSequence;
         const playbackLoadTokenAtRequestStart = audioSourceLoadToken;
         const userAtRequestStart = getStoredUser();
+        const requestUserId = String(userAtRequestStart?._id || '');
+        if (musicCatalogUserId !== requestUserId) {
+            musicCatalogUserId = requestUserId;
+            musicCatalogLoaded = false;
+            musicCatalogSignature = null;
+        }
         const previousCatalogTrackIds = new Set(playlist.map(getTrackStorageId));
         const previousActiveQueueTrackIds = activeQueueTracks.map(getTrackStorageId);
         const previousTracksById = new Map(playlist.map(track => [getTrackStorageId(track), track]));
@@ -7318,9 +7403,11 @@ export function initMusicPlayer() {
         const previousPlaybackTime = ownsCurrentPlayback && Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
         const wasPlayingBeforeRefresh = ownsCurrentPlayback && !audio.paused && !audio.ended;
         let libraryLoaded = false;
+        let catalogChanged = false;
+        let catalogAppliedFromCache = false;
         let cachedLibrary = null;
-        if (inlineSpinner) inlineSpinner.style.display = 'block';
-        if (perroGif) perroGif.style.display = 'none';
+        if (!musicCatalogLoaded && inlineSpinner) inlineSpinner.style.display = 'block';
+        if (!musicCatalogLoaded && perroGif) perroGif.style.display = 'none';
 
         try {
             if (userAtRequestStart?._id) {
@@ -7330,9 +7417,11 @@ export function initMusicPlayer() {
                     console.warn('No se pudo leer el catálogo local antes de sincronizar.', cacheError);
                 }
                 if (requestSequence !== musicDataRequestSequence) return;
-                if (cachedLibrary) {
+                if (cachedLibrary && (!musicCatalogLoaded || offlineOnly || !navigator.onLine)) {
                     playlist = cachedLibrary.songs || [];
                     libraryLoaded = true;
+                    musicCatalogLoaded = true;
+                    catalogAppliedFromCache = true;
                     renderAllSongs();
                     await hydrateOfflineSongCovers(playlist);
                     if (requestSequence !== musicDataRequestSequence) return;
@@ -7348,9 +7437,14 @@ export function initMusicPlayer() {
             } else {
                 const data = await fetchJsonWithRetry(`${API_URL}/songs`);
                 if (requestSequence !== musicDataRequestSequence) return;
-                playlist = data.songs || [];
+                const nextPlaylist = Array.isArray(data?.songs) ? data.songs : [];
+                const nextSignature = JSON.stringify(nextPlaylist);
+                catalogChanged = nextSignature !== musicCatalogSignature;
+                if (catalogChanged) playlist = nextPlaylist;
                 libraryLoaded = true;
-                if (userAtRequestStart?._id) {
+                musicCatalogLoaded = true;
+                musicCatalogSignature = nextSignature;
+                if (catalogChanged && userAtRequestStart?._id) {
                     try {
                         await saveOfflineLibrary(userAtRequestStart._id, playlist);
                     } catch (error) {
@@ -7385,6 +7479,8 @@ export function initMusicPlayer() {
                 setStoredUser(cachedUser);
                 playlist = cachedLibrary.songs || [];
                 libraryLoaded = true;
+                musicCatalogLoaded = true;
+                catalogAppliedFromCache = true;
                 await hydrateOfflineSongCovers(playlist);
                 hideAuthOverlay();
                 updateOfflineCacheStatus('Sin conexión: reproduciendo el catálogo guardado en este dispositivo.');
@@ -7459,7 +7555,7 @@ export function initMusicPlayer() {
             }
         }
         await refreshOfflineAudioAvailability();
-        renderAllSongs();
+        if (catalogChanged || catalogAppliedFromCache || !musicCatalogSignature) renderAllSongs();
         const refreshedCurrentTrack = selectedTrackId
             ? playlist.find(track => String(track._id) === String(selectedTrackId))
             : null;

@@ -2931,7 +2931,18 @@ app.get('/api/songs', async (req, res) => {
       }
       return songObj;
     });
-    res.json({ songs: songsWithProxy });
+    const responseBody = JSON.stringify({ songs: songsWithProxy });
+    const etag = `W/"${createHash('sha256').update(responseBody).digest('hex')}"`;
+    res.set('Cache-Control', 'private, no-cache');
+    res.vary('Authorization');
+    res.set('ETag', etag);
+    const ifNoneMatch = req.get('If-None-Match');
+    const matchesEtag = ifNoneMatch?.split(',').some(candidate => {
+      const normalizedCandidate = candidate.trim().replace(/^W\//, '');
+      return normalizedCandidate === '*' || normalizedCandidate === etag.replace(/^W\//, '');
+    });
+    if (matchesEtag) return res.status(304).end();
+    return res.type('json').send(responseBody);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -5379,7 +5390,8 @@ if (isMainModule) {
       }
     }).catch(error => console.error('Error actualizando presencia y amigos del socket:', error));
 
-    socket.on('playbackStateRequest', async (payload = {}) => {
+    socket.on('playbackStateRequest', async (payload = {}, acknowledge = () => {}) => {
+      const acknowledgeResult = typeof acknowledge === 'function' ? acknowledge : () => {};
       try {
         const deviceId = payload && typeof payload === 'object' && !Array.isArray(payload)
           ? payload.deviceId
@@ -5477,8 +5489,18 @@ if (isMainModule) {
             });
           }
         }
+        acknowledgeResult({
+          success: true,
+          userId: authenticatedUserId,
+          devices: await getConnectedPlaybackDevices(),
+          playback: playback?.songId ? playback : null
+        });
       } catch (error) {
         console.error('No se pudo consultar la reproducción activa del usuario:', error);
+        acknowledgeResult({
+          success: false,
+          error: 'No se pudo sincronizar el estado de reproducción y los dispositivos.'
+        });
       }
     });
 
@@ -5505,10 +5527,6 @@ if (isMainModule) {
           error: 'No hay una sesión de reproducción disponible.',
           playbackUnavailable: true
         });
-        return;
-      }
-      if (playback.deviceId === deviceId) {
-        acknowledgeResult({ success: true, local: true });
         return;
       }
       const ownerSocket = getPlaybackOwnerSocket(playback);

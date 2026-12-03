@@ -35,11 +35,13 @@
     },
     "asarUnpack": [
       "backend/**",
+      "src/playbackQueue.js",
       "node_modules/**"
     ],
     "files": [
       "electron/**",
       "backend/**",
+      "src/playbackQueue.js",
       "dist/**",
       "package.json"
     ],
