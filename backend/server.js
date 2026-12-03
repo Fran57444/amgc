@@ -1760,12 +1760,14 @@ app.get('/desktop/media/:fileId', async (req, res) => {
   }
 
   const useThumbnail = req.query.thumbnail === '1';
+  const isAudioRequest = req.query.mediaType === 'audio';
+  const cacheAudio = isAudioRequest && req.query.cacheAudio === '1';
   const mediaCacheDirectory = path.join(process.cwd(), 'media-cache');
   const cachedAudioPath = path.join(mediaCacheDirectory, `${fileId}.mp3`);
   const maxCachedAudioBytes = 1024 * 1024 * 1024;
   const audioCacheLifetimeMs = 30 * 24 * 60 * 60 * 1000;
 
-  if (!useThumbnail) {
+  if (cacheAudio && !useThumbnail) {
     try {
       const cachedAudio = await fs.promises.stat(cachedAudioPath);
       if (cachedAudio.isFile()
@@ -1843,6 +1845,10 @@ app.get('/desktop/media/:fileId', async (req, res) => {
     for (const url of urls) {
       response = await fetch(url, { headers, signal: controller.signal });
       contentType = response.headers.get('content-type') || 'application/octet-stream';
+      if (isAudioRequest
+        && contentType.split(';', 1)[0].trim().toLowerCase() === 'application/octet-stream') {
+        contentType = 'audio/mpeg';
+      }
       if (response.ok
         && !contentType.includes('text/html')
         && (!useThumbnail || contentType.startsWith('image/'))) break;
@@ -1877,7 +1883,8 @@ app.get('/desktop/media/:fileId', async (req, res) => {
     });
     const contentRangeMatch = response.headers.get('content-range')
       ?.match(/^bytes 0-(\d+)\/(\d+)$/);
-    const isCompleteAudio = !useThumbnail
+    const isCompleteAudio = cacheAudio
+      && !useThumbnail
       && contentType.startsWith('audio/')
       && (response.status === 200
         || (contentRangeMatch && Number(contentRangeMatch[1]) + 1 === Number(contentRangeMatch[2])));

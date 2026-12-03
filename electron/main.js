@@ -1081,7 +1081,8 @@ function createMainWindow() {
             return;
         }
 
-        const fileId = new URL(details.url).pathname.split('/').pop();
+        const requestUrl = new URL(details.url);
+        const fileId = requestUrl.pathname.split('/').pop();
         if (!/^[\w-]{25,}$/.test(fileId || '')) {
             callback({});
             return;
@@ -1094,6 +1095,10 @@ function createMainWindow() {
             );
             mediaUrl.searchParams.set('key', desktopDownloadKey);
             if (details.resourceType === 'image') mediaUrl.searchParams.set('thumbnail', '1');
+            if (details.resourceType === 'media'
+                || requestUrl.searchParams.get('amgcMediaType') === 'audio') {
+                mediaUrl.searchParams.set('mediaType', 'audio');
+            }
             callback({
                 redirectURL: mediaUrl.href
             });

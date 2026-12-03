@@ -139,6 +139,8 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
         const existing = await getOfflineMedia(key);
         if (existing?.sourceUrl === resolvedUrl) return false;
         const resourceHost = new URL(resolvedUrl).host;
+        const requestUrl = new URL(resolvedUrl);
+        if (key.endsWith(':audio')) requestUrl.searchParams.set('amgcMediaType', 'audio');
         let response;
         let blob;
         let lastNetworkError;
@@ -146,7 +148,7 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
             const controller = new AbortController();
             const timeoutId = setTimeout(() => controller.abort(), OFFLINE_RESOURCE_TIMEOUT_MS);
             try {
-                response = await fetch(resolvedUrl, {
+                response = await fetch(requestUrl.href, {
                     credentials: 'omit',
                     signal: controller.signal
                 });
@@ -299,8 +301,11 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
                             }
                         } finally {
                             cacheCompleted += 1;
+                            const failureDetails = firstFailure
+                                ? `: ${firstFailure.slice(0, 180)}`
+                                : '';
                             updateStatus(
-                                `Descargas offline: ${cacheCompleted}/${cacheTotal}${failureCount ? ` · ${failureCount} con error` : ''}.`,
+                                `Descargas offline: ${cacheCompleted}/${cacheTotal}${failureCount ? ` · ${failureCount} con error${failureDetails}` : ''}.`,
                                 { completed: cacheCompleted, total: cacheTotal }
                             );
                             if (storageFull) {
