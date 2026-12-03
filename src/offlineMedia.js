@@ -85,8 +85,20 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
     }
 
     async function downloadOfflineAudio(key, sourceUrl) {
-        if (!getDriveFileId(sourceUrl)) return null;
-        await cacheRemoteResource(key, sourceUrl);
+        const fileId = getDriveFileId(sourceUrl);
+        if (!fileId) return null;
+        try {
+            await cacheRemoteResource(key, sourceUrl);
+        } catch (error) {
+            if (!navigator.onLine || !(error.cause instanceof TypeError)) throw error;
+            updateStatus(
+                'No se pudo guardar esta canción en la caché web. Se reproducirá desde Google Drive, pero no estará disponible sin conexión.'
+            );
+            const directUrl = new URL('https://drive.google.com/uc');
+            directUrl.searchParams.set('export', 'download');
+            directUrl.searchParams.set('id', fileId);
+            return directUrl.href;
+        }
         return getOfflineObjectUrl(key, sourceUrl);
     }
 
@@ -164,7 +176,11 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
             }
         }
         if (!response?.ok || !blob) {
-            throw new Error(`No se pudo descargar desde ${resourceHost} después de 3 intentos: ${lastNetworkError?.message || 'respuesta vacía del servidor'}`);
+            const error = new Error(
+                `No se pudo descargar desde ${resourceHost} después de 3 intentos: ${lastNetworkError?.message || 'respuesta vacía del servidor'}`
+            );
+            if (lastNetworkError) error.cause = lastNetworkError;
+            throw error;
         }
         if (!blob.size) throw new Error('El recurso descargado está vacío.');
         await saveOfflineMedia(key, blob, blob.type, resolvedUrl);
