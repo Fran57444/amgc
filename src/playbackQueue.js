@@ -118,6 +118,20 @@ export function getQueueAdvanceCount(previousIds, nextIds) {
     : null;
 }
 
+export function remapPlaybackHistory(history, trackIds) {
+  if (!Array.isArray(history) || !Array.isArray(trackIds)) return [];
+  const indexByTrackId = new Map(trackIds.map((trackId, index) => [String(trackId || ''), index]));
+  return history
+    .map(entry => {
+      const trackId = String(entry?.trackId || '');
+      const index = indexByTrackId.get(trackId);
+      return trackId && Number.isInteger(index)
+        ? { index, trackId, source: entry.source }
+        : null;
+    })
+    .filter(Boolean);
+}
+
 export function applyAccountQueueAdvance({
   revision,
   currentRevision,

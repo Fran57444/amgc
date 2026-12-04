@@ -22,6 +22,7 @@ import {
     isCurrentAccountQueuePlayRequest,
     preserveShuffleTrackIds,
     removeQueuedTrackIds,
+    remapPlaybackHistory,
     selectUpcomingQueueItemById
 } from './playbackQueue.js';
 import {
@@ -1330,6 +1331,8 @@ export function initMusicPlayer() {
     let accountQueueName = 'GENERAL';
     let accountQueueRevision = 0;
     let accountQueueSnapshotSignature = null;
+    let accountQueuePublishPromise = null;
+    let queuedAccountQueuePublish = null;
     let accountQueueDeviceId = null;
     let accountQueueSnapshotCached = false;
     let accountQueuePendingIds = null;
@@ -3625,7 +3628,8 @@ export function initMusicPlayer() {
                         ? accountQueueIds[0]
                             || String(playlist[getSequentialQueueIndices()[0]]?._id || playback.songId || '')
                         : action === 'previous'
-                            ? String(playlist[playbackHistory.at(-1)?.index]?._id || playback.songId || '')
+                        ? getTrackStorageId(playlist[getPlaybackHistoryTrackIndex(playbackHistory.at(-1))])
+                            || String(playback.songId || '')
                             : String(playback.songId || '');
                 const queuePosition = action === 'next' && accountQueueIds[0] === transferSongId
                     ? 0
@@ -3936,7 +3940,12 @@ export function initMusicPlayer() {
     }
 
     function broadcastPlaybackState(force = false) {
-        if (isRestoringInitialPlayback || suppressStartupPlaybackUpdates || isActivatingPlaybackTransfer) return;
+        if (
+            isRestoringInitialPlayback
+            || suppressStartupPlaybackUpdates
+            || isActivatingPlaybackTransfer
+            || playbackNavigationSideEffectsPending
+        ) return;
         const user = getStoredUser();
         const track = getCurrentTrack();
         if (
@@ -4689,7 +4698,12 @@ export function initMusicPlayer() {
     }
 
     async function updateUserStatus(isOnline) {
-        if (isRestoringInitialPlayback || suppressStartupPlaybackUpdates || isActivatingPlaybackTransfer) return;
+        if (
+            isRestoringInitialPlayback
+            || suppressStartupPlaybackUpdates
+            || isActivatingPlaybackTransfer
+            || playbackNavigationSideEffectsPending
+        ) return;
         const user = getStoredUser();
         if (!user) return;
         const track = getCurrentTrack();
@@ -5140,9 +5154,7 @@ export function initMusicPlayer() {
                         acknowledge({ success: true });
                         return;
                     }
-                    if (getCurrentTrack()) {
-                        playbackHistory.push({ index: currentTrackIndex, source: currentTrackSource });
-                    }
+                    if (getCurrentTrack()) rememberPlaybackHistory();
                     const started = await (queueKind === 'upcoming'
                         ? playUpcomingQueueTrack(queuePosition)
                         : loadAndPlayTrack(trackIndex, 'regular'));
@@ -5408,9 +5420,7 @@ export function initMusicPlayer() {
             const consumedShuffleTrackIds = source === 'shuffle'
                 ? getTrackIdsForIndices(sourceIndices.slice(0, sourcePosition + 1))
                 : [];
-            if (playlist[currentTrackIndex]) {
-                playbackHistory.push({ index: currentTrackIndex, source: currentTrackSource });
-            }
+            if (playlist[currentTrackIndex]) rememberPlaybackHistory();
             try {
                 const loaded = await loadAndPlayTrack(trackIndex, source);
                 if (loaded && currentPosition >= explicitQueueLength) {
@@ -7052,8 +7062,8 @@ export function initMusicPlayer() {
             trackId: getTrackStorageId(getCurrentTrack()),
             source: currentTrackSource,
             anchorTrackId: generalQueueAnchorTrackId,
-            history: playbackHistory.map(({ index, source }) => ({
-                trackId: getTrackStorageId(playlist[index]),
+            history: playbackHistory.map(({ index, trackId, source }) => ({
+                trackId: trackId || getTrackStorageId(playlist[index]),
                 source
             })).filter(entry => entry.trackId),
             customQueueTrackIds: customQueue.map(getTrackStorageId).filter(Boolean),
@@ -7088,12 +7098,10 @@ export function initMusicPlayer() {
         currentTrackId = playlist[trackIndex]._id || null;
         currentTrackSource = snapshot.source;
         generalQueueAnchorTrackId = snapshot.anchorTrackId;
-        playbackHistory = snapshot.history
-            .map(({ trackId, source }) => ({
-                index: playlist.findIndex(track => getTrackStorageId(track) === trackId),
-                source
-            }))
-            .filter(entry => entry.index >= 0);
+        playbackHistory = remapPlaybackHistory(
+            snapshot.history,
+            playlist.map(getTrackStorageId)
+        );
         customQueue = snapshot.customQueueTrackIds
             .map(trackId => playlist.find(track => getTrackStorageId(track) === trackId))
             .filter(Boolean);
@@ -7163,6 +7171,18 @@ export function initMusicPlayer() {
     function resetPlaybackHistory() {
         playbackHistory = [];
         unplayedIndices = isShuffle ? buildShuffleQueue() : [];
+    }
+
+    function rememberPlaybackHistory(index = currentTrackIndex, source = currentTrackSource) {
+        const trackId = getTrackStorageId(playlist[index]);
+        if (trackId) playbackHistory.push({ index, trackId, source });
+    }
+
+    function getPlaybackHistoryTrackIndex(entry) {
+        if (entry?.trackId) {
+            return playlist.findIndex(track => getTrackStorageId(track) === String(entry.trackId));
+        }
+        return Number.isInteger(entry?.index) && playlist[entry.index] ? entry.index : -1;
     }
     async function fetchJsonWithRetry(url, options = {}, attempts = 5) {
         let lastError;
@@ -7658,12 +7678,12 @@ export function initMusicPlayer() {
         const previousShuffleTrackIds = isShuffle
             ? unplayedIndices.map(index => getTrackStorageId(playlist[index])).filter(Boolean)
             : null;
-        const previousShuffleHistory = isShuffle
-            ? playbackHistory.map(({ index, source }) => ({
-                trackId: getTrackStorageId(playlist[index]),
+        const previousPlaybackHistory = playbackHistory
+            .map(({ index, trackId, source }) => ({
+                trackId: trackId || getTrackStorageId(playlist[index]),
                 source
-            })).filter(entry => entry.trackId)
-            : null;
+            }))
+            .filter(entry => entry.trackId);
         const ownsCurrentPlayback = Boolean(
             userAtRequestStart?._id
             && String(playbackActivityUserId || '') === String(userAtRequestStart._id)
@@ -7806,12 +7826,13 @@ export function initMusicPlayer() {
                 ))
                 .map(({ index }) => index);
             unplayedIndices.push(...shuffleIndices(newTrackIndices));
-            playbackHistory = previousShuffleHistory
-                .map(({ trackId, source }) => ({ index: indexByTrackId.get(trackId), source }))
-                .filter(entry => Number.isInteger(entry.index));
         } else {
-            resetPlaybackHistory();
+            unplayedIndices = [];
         }
+        playbackHistory = remapPlaybackHistory(
+            previousPlaybackHistory,
+            playlist.map(getTrackStorageId)
+        );
         if (editingTrackId) {
             editingTrackIndex = playlist.findIndex(track => String(track._id) === editingTrackId);
             const trackStillExists = editingTrackIndex !== -1;
@@ -9127,6 +9148,45 @@ export function initMusicPlayer() {
     }
 
     function publishAccountQueueSnapshot(force = false, allowPending = false) {
+        if (accountQueuePublishPromise) {
+            queuedAccountQueuePublish = {
+                force: Boolean(force || queuedAccountQueuePublish?.force),
+                allowPending: Boolean(allowPending || queuedAccountQueuePublish?.allowPending)
+            };
+            return accountQueuePublishPromise;
+        }
+
+        const publishLatestQueueState = async () => {
+            let result = await publishAccountQueueSnapshotNow(force, allowPending);
+            while (queuedAccountQueuePublish) {
+                const queuedPublish = queuedAccountQueuePublish;
+                queuedAccountQueuePublish = null;
+                result = await publishAccountQueueSnapshotNow(
+                    queuedPublish.force,
+                    queuedPublish.allowPending
+                );
+            }
+            return result;
+        };
+        const publishPromise = publishLatestQueueState();
+        accountQueuePublishPromise = publishPromise;
+        const clearPublishPromise = () => {
+            if (accountQueuePublishPromise !== publishPromise) return;
+            accountQueuePublishPromise = null;
+            if (queuedAccountQueuePublish) {
+                const queuedPublish = queuedAccountQueuePublish;
+                queuedAccountQueuePublish = null;
+                void publishAccountQueueSnapshot(
+                    queuedPublish.force,
+                    queuedPublish.allowPending
+                );
+            }
+        };
+        void publishPromise.then(clearPublishPromise, clearPublishPromise);
+        return publishPromise;
+    }
+
+    function publishAccountQueueSnapshotNow(force = false, allowPending = false) {
         if (
             !playbackOwnerConfirmed
             || getRemotePlaybackSession()
@@ -9702,9 +9762,7 @@ export function initMusicPlayer() {
         const previousTime = Number(audio.currentTime) || 0;
         const wasPlaying = !audio.paused && !audio.ended;
         const previousLoadToken = audioSourceLoadToken;
-        if (playlist[currentTrackIndex]) {
-            playbackHistory.push({ index: currentTrackIndex, source: currentTrackSource });
-        }
+        if (playlist[currentTrackIndex]) rememberPlaybackHistory();
         const loaded = await loadAndPlayTrack(trackIndex, 'custom');
         if (!loaded) {
             if (audioSourceLoadToken === previousLoadToken + 1) {
@@ -9830,13 +9888,13 @@ export function initMusicPlayer() {
                     resetPlaybackHistory();
                 }
                 if (queueSource && selectedTrackIndex !== currentTrackIndex && playlist[currentTrackIndex]) {
-                    playbackHistory.push({ index: currentTrackIndex, source: currentTrackSource });
+                    rememberPlaybackHistory();
 
                     if (queueSource === 'shuffle') {
                         const queuedPosition = unplayedIndices.indexOf(selectedTrackIndex);
                         if (queuedPosition !== -1) {
                             unplayedIndices.slice(0, queuedPosition).forEach(index => {
-                                playbackHistory.push({ index, source: 'shuffle' });
+                                rememberPlaybackHistory(index, 'shuffle');
                             });
                             unplayedIndices.splice(0, queuedPosition + 1);
                         }
@@ -9845,7 +9903,7 @@ export function initMusicPlayer() {
                         const queuedPosition = upcomingIndices.indexOf(selectedTrackIndex);
                         if (queuedPosition > 0) {
                             upcomingIndices.slice(0, queuedPosition).forEach(index => {
-                                playbackHistory.push({ index, source: 'regular' });
+                                rememberPlaybackHistory(index, 'regular');
                             });
                         }
                     }
@@ -13597,7 +13655,7 @@ export function initMusicPlayer() {
                         : customQueue.findIndex(item => item === track);
                     if (trackIndex !== -1 && queuePosition !== -1) {
                         customQueue.splice(0, queuePosition + 1);
-                        playbackHistory.push({ index: currentTrackIndex, source: currentTrackSource });
+                        rememberPlaybackHistory();
                         loadAndPlayTrack(trackIndex, 'custom');
                     }
                 });
@@ -14075,9 +14133,7 @@ export function initMusicPlayer() {
         const previousSource = currentTrackSource;
         const navigationSnapshot = beginPlaybackNavigation();
         const previousLoadToken = audioSourceLoadToken;
-        if (playlist[previousIndex]) {
-            playbackHistory.push({ index: previousIndex, source: previousSource });
-        }
+        if (playlist[previousIndex]) rememberPlaybackHistory(previousIndex, previousSource);
         consumeQueue();
         const playbackPromise = loadAndPlayTrack(index, source, true, 0, false, {
             syncQueue: false,
@@ -14121,7 +14177,14 @@ export function initMusicPlayer() {
             if (sharedQueueJamActive) requestJamPlayback('previous');
             return false;
         }
+        while (
+            playbackHistory.length > 0
+            && getPlaybackHistoryTrackIndex(playbackHistory[playbackHistory.length - 1]) < 0
+        ) {
+            playbackHistory.pop();
+        }
         const previous = playbackHistory[playbackHistory.length - 1];
+        const previousTrackIndex = getPlaybackHistoryTrackIndex(previous);
         if (!previous) {
             const currentPosition = activeQueueTracks.findIndex(track => playlist.indexOf(track) === currentTrackIndex);
             const fallbackTrack = activeQueueTracks[currentPosition - 1] || activeQueueTracks[activeQueueTracks.length - 1];
@@ -14145,7 +14208,7 @@ export function initMusicPlayer() {
         }
         const loadToken = audioSourceLoadToken;
         const playbackPromise = loadAndPlayTrack(
-            previous.index,
+            previousTrackIndex,
             previous.source,
             true,
             0,
@@ -14840,7 +14903,7 @@ export function initMusicPlayer() {
     });
 
     audio.addEventListener('seeked', () => {
-        if (!isCurrentAudioSource(getCurrentTrack())) return;
+        if (!isCurrentAudioSource(getCurrentTrack()) || playbackNavigationSideEffectsPending) return;
         updateDiscordPresence();
         persistPlaybackPosition(true);
         broadcastPlaybackState(true);

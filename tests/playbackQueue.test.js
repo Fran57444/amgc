@@ -8,6 +8,7 @@ import {
   hasLocalAccountQueueChanges,
   isCurrentAccountQueuePlayRequest,
   preserveShuffleTrackIds,
+  remapPlaybackHistory,
   removeQueuedTrackIds,
   selectUpcomingQueueItem,
   selectUpcomingQueueItemById
@@ -146,6 +147,15 @@ test('getQueueAdvanceCount identifies only prefix consumption', () => {
   assert.equal(getQueueAdvanceCount(['a', 'b'], ['a', 'b']), 0);
   assert.equal(getQueueAdvanceCount(['a', 'b'], ['a', 'c']), null);
   assert.equal(getQueueAdvanceCount(['a'], ['a', 'b']), null);
+});
+
+test('playback history follows track IDs when the catalog order changes', () => {
+  assert.deepEqual(remapPlaybackHistory([
+    { index: 0, trackId: 'song-y', source: 'regular' },
+    { index: 1, trackId: 'removed-song', source: 'shuffle' }
+  ], ['song-z', 'song-y']), [
+    { index: 1, trackId: 'song-y', source: 'regular' }
+  ]);
 });
 
 test('account queue advances apply compact deltas only at the next revision', () => {
