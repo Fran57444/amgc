@@ -2,6 +2,7 @@ import {
     getOfflineMedia,
     getOfflineMediaIndex,
     getOfflineAudioSongIds as getStoredOfflineAudioSongIds,
+    markOfflineMediaForOfflineMode,
     saveOfflineMedia
 } from './offlineStore.js';
 
@@ -134,10 +135,15 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
         }));
     }
 
-    async function cacheRemoteResource(key, resourceUrl) {
+    async function cacheRemoteResource(key, resourceUrl, offlineMode = false) {
         const resolvedUrl = getOfflineResourceUrl(resourceUrl);
         const existing = await getOfflineMedia(key);
-        if (existing?.sourceUrl === resolvedUrl) return false;
+        if (existing?.sourceUrl === resolvedUrl) {
+            if (offlineMode && /^song:.+:audio$/.test(key)) {
+                await markOfflineMediaForOfflineMode(key);
+            }
+            return false;
+        }
         const resourceHost = new URL(resolvedUrl).host;
         const requestUrl = new URL(resolvedUrl);
         if (key.endsWith(':audio')) requestUrl.searchParams.set('amgcMediaType', 'audio');
@@ -185,7 +191,7 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
             throw error;
         }
         if (!blob.size) throw new Error('El recurso descargado está vacío.');
-        await saveOfflineMedia(key, blob, blob.type, resolvedUrl);
+        await saveOfflineMedia(key, blob, blob.type, resolvedUrl, offlineMode);
         const cachedObjectUrl = objectUrls.get(key);
         if (cachedObjectUrl) {
             objectUrls.delete(key);
@@ -257,6 +263,14 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
                 }
 
                 const cachedResources = await getOfflineMediaIndex();
+                for (const [key, url] of resources) {
+                    if (
+                        /^song:.+:audio$/.test(key)
+                        && cachedResources.get(key) === getOfflineResourceUrl(url)
+                    ) {
+                        await markOfflineMediaForOfflineMode(key);
+                    }
+                }
                 const missingResources = [...resources].filter(([key, url]) => (
                     cachedResources.get(key) !== getOfflineResourceUrl(url)
                 ));
@@ -282,7 +296,7 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
                         const [key, url] = missingResources[nextResourceIndex];
                         nextResourceIndex += 1;
                         try {
-                            if (await cacheRemoteResource(key, url)) downloadedResourceCount += 1;
+                            if (await cacheRemoteResource(key, url, true)) downloadedResourceCount += 1;
                         } catch (error) {
                             let savedAfterError = false;
                             try {
@@ -336,7 +350,7 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
             } else if (failureCount && navigator.onLine && getState().enabled) {
                 updateStatus(`${failureCount} recursos no se pudieron guardar. ${firstFailure}`);
             } else if (!failureCount && downloadedResourceCount > 0 && navigator.onLine && getState().enabled) {
-                updateStatus('Descarga offline completada.');
+                updateStatus('');
             }
         } catch (error) {
             console.error('No se pudo sincronizar la caché offline.', error);

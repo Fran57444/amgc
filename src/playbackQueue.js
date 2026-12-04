@@ -8,6 +8,74 @@ export function selectUpcomingQueueItem(queue, index) {
   };
 }
 
+export function selectUpcomingQueueItemById(queue, songId, position = -1) {
+  const normalizedSongId = String(songId || '');
+  if (!Array.isArray(queue) || !normalizedSongId || !Number.isInteger(position) || position < 0) {
+    return null;
+  }
+  const selectedPosition = String(queue[position]) === normalizedSongId
+    ? position
+    : queue.findIndex(item => String(item) === normalizedSongId);
+  const selection = selectUpcomingQueueItem(queue, selectedPosition);
+  return selection && String(selection.track) === normalizedSongId ? selection : null;
+}
+
+export function hasLocalAccountQueueChanges(localSongIds, snapshotSongIds, hasCachedSnapshot) {
+  if (!Array.isArray(localSongIds) || !Array.isArray(snapshotSongIds)) return false;
+  if (!hasCachedSnapshot) return localSongIds.length > 0;
+  return localSongIds.length !== snapshotSongIds.length
+    || localSongIds.some((songId, index) => String(songId) !== String(snapshotSongIds[index]));
+}
+
+export function getQueueIndicesWithWrap(queueIndices, currentIndex) {
+  if (!Array.isArray(queueIndices)) return [];
+  const currentPosition = queueIndices.indexOf(currentIndex);
+  if (currentPosition < 0) return [...queueIndices];
+  const upcomingIndices = queueIndices.slice(currentPosition + 1);
+  return upcomingIndices.length
+    ? upcomingIndices
+    : queueIndices.filter(index => index !== currentIndex);
+}
+
+export function removeQueuedTrackIds(queueIds, consumedTrackIds) {
+  if (!Array.isArray(queueIds) || !Array.isArray(consumedTrackIds)) return [];
+  const consumedIds = new Set(consumedTrackIds.map(String));
+  return queueIds.filter(trackId => !consumedIds.has(String(trackId)));
+}
+
+export function preserveShuffleTrackIds(previousTrackIds, availableTrackIds, currentTrackId) {
+  if (!Array.isArray(previousTrackIds) || !Array.isArray(availableTrackIds)) return [];
+  const currentId = String(currentTrackId || '');
+  const availableIds = new Set(availableTrackIds.map(String));
+  const preservedIds = new Set();
+  return previousTrackIds.map(String).filter(trackId => {
+    if (
+      !trackId
+      || trackId === currentId
+      || !availableIds.has(trackId)
+      || preservedIds.has(trackId)
+    ) return false;
+    preservedIds.add(trackId);
+    return true;
+  });
+}
+
+export function createPlaybackNavigationQueue(onError = () => {}) {
+  let pendingOperations = Promise.resolve();
+
+  return {
+    enqueue(operation) {
+      const result = pendingOperations.then(operation, operation);
+      const completed = result.catch(error => {
+        onError(error);
+        return false;
+      });
+      pendingOperations = completed.then(() => undefined);
+      return completed;
+    }
+  };
+}
+
 export function isCurrentAccountQueuePlayRequest({
   requestedRevision,
   currentRevision,

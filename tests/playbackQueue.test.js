@@ -1,12 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  createPlaybackNavigationQueue,
   getQueueAdvanceCount,
+  getQueueIndicesWithWrap,
+  hasLocalAccountQueueChanges,
   isCurrentAccountQueuePlayRequest,
-  selectUpcomingQueueItem
+  preserveShuffleTrackIds,
+  removeQueuedTrackIds,
+  selectUpcomingQueueItem,
+  selectUpcomingQueueItemById
 } from '../src/playbackQueue.js';
 import {
   createPlaybackTransferSingleFlight,
+  isNewPlaybackTransfer,
+  isStaleDeferredPlaybackOwnerUpdate,
   normalizePlaybackDeviceList,
   shouldRetryPendingPlaybackTakeover
 } from '../src/playbackState.js';
@@ -28,6 +36,70 @@ test('selectUpcomingQueueItem rejects invalid indexes', () => {
   assert.equal(selectUpcomingQueueItem([], 0), null);
 });
 
+test('takeover consumes only the selected account-queue item and earlier items', () => {
+  const queue = ['first', 'selected', 'later'];
+  const selection = selectUpcomingQueueItemById(queue, 'selected', 1);
+
+  assert.deepEqual(selection, {
+    track: 'selected',
+    remainingTracks: ['later']
+  });
+  assert.deepEqual(queue, ['first', 'selected', 'later']);
+  assert.equal(selectUpcomingQueueItemById(queue, 'selected', -1), null);
+});
+
+test('playback navigation serializes rapid next and previous requests', async () => {
+  const navigationQueue = createPlaybackNavigationQueue();
+  const order = [];
+  let releaseFirst;
+  const first = navigationQueue.enqueue(async () => {
+    order.push('first-start');
+    await new Promise(resolve => {
+      releaseFirst = resolve;
+    });
+    order.push('first-end');
+  });
+  const second = navigationQueue.enqueue(() => {
+    order.push('second');
+  });
+
+  await Promise.resolve();
+  assert.deepEqual(order, ['first-start']);
+  releaseFirst();
+  await Promise.all([first, second]);
+  assert.deepEqual(order, ['first-start', 'first-end', 'second']);
+});
+
+test('a failed navigation is reported and does not block later requests', async () => {
+  const errors = [];
+  const navigationQueue = createPlaybackNavigationQueue(error => errors.push(error.message));
+  const order = [];
+
+  assert.equal(await navigationQueue.enqueue(() => {
+    throw new Error('load failed');
+  }), false);
+  await navigationQueue.enqueue(() => order.push('next request'));
+
+  assert.deepEqual(errors, ['load failed']);
+  assert.deepEqual(order, ['next request']);
+});
+
+test('stale account snapshots do not replace a locally changed queue', () => {
+  assert.equal(hasLocalAccountQueueChanges([], [], true), false);
+  assert.equal(hasLocalAccountQueueChanges(['local'], [], true), true);
+  assert.equal(hasLocalAccountQueueChanges(['local'], [], false), true);
+  assert.equal(hasLocalAccountQueueChanges([], [], false), false);
+  assert.equal(hasLocalAccountQueueChanges(['same'], ['same'], true), false);
+  assert.equal(hasLocalAccountQueueChanges(['new'], ['old'], true), true);
+});
+
+test('account queue wraps to the beginning only after its current source reaches the end', () => {
+  assert.deepEqual(getQueueIndicesWithWrap([0, 1, 2], 1), [2]);
+  assert.deepEqual(getQueueIndicesWithWrap([0, 1, 2], 2), [0, 1]);
+  assert.deepEqual(getQueueIndicesWithWrap([2], 2), []);
+  assert.deepEqual(getQueueIndicesWithWrap([0, 1, 2], 8), [0, 1, 2]);
+});
+
 test('account queue play requests require the current revision and membership', () => {
   const request = {
     requestedRevision: 12,
@@ -41,6 +113,27 @@ test('account queue play requests require the current revision and membership', 
   assert.equal(isCurrentAccountQueuePlayRequest({ ...request, requestedRevision: '10' }), false);
   assert.equal(isCurrentAccountQueuePlayRequest({ ...request, songId: 'removed-song' }), false);
   assert.equal(isCurrentAccountQueuePlayRequest({ ...request, requestedRevision: undefined }), false);
+});
+
+test('shuffle completion preserves later tracks when a catalog refresh already removed the selected track', () => {
+  const queueAfterRefresh = ['skipped-unplayable-track', 'later-track'];
+  const consumedBeforeRefresh = ['skipped-unplayable-track', 'selected-track'];
+
+  assert.deepEqual(
+    removeQueuedTrackIds(queueAfterRefresh, consumedBeforeRefresh),
+    ['later-track']
+  );
+});
+
+test('playback takeover keeps the existing shuffle order and removes missing or current tracks', () => {
+  assert.deepEqual(
+    preserveShuffleTrackIds(
+      ['third', 'current', 'missing', 'first', 'third'],
+      ['first', 'current', 'third', 'new'],
+      'current'
+    ),
+    ['third', 'first']
+  );
 });
 
 test('getQueueAdvanceCount identifies only prefix consumption', () => {
@@ -119,6 +212,29 @@ test('a failed transfer activation does not block a later retry', async () => {
     return { success: true };
   }), { success: true });
   assert.equal(activationCount, 2);
+});
+
+test('completed transfers discard a deferred owner update from the former device', () => {
+  const deferredUpdate = {
+    playback: {
+      deviceId: 'desktop',
+      transferId: 'transfer-3',
+      transferPending: true
+    }
+  };
+
+  assert.equal(isStaleDeferredPlaybackOwnerUpdate(deferredUpdate, 'transfer-3', 'phone'), true);
+  assert.equal(isStaleDeferredPlaybackOwnerUpdate({
+    playback: { ...deferredUpdate.playback, deviceId: 'phone' }
+  }, 'transfer-3', 'phone'), false);
+  assert.equal(isStaleDeferredPlaybackOwnerUpdate(deferredUpdate, 'transfer-4', 'phone'), false);
+});
+
+test('completed transfer snapshots do not reactivate the same playback transfer', () => {
+  assert.equal(isNewPlaybackTransfer('transfer-3', 'transfer-3'), false);
+  assert.equal(isNewPlaybackTransfer('transfer-4', 'transfer-3'), true);
+  assert.equal(isNewPlaybackTransfer('transfer-3', null), true);
+  assert.equal(isNewPlaybackTransfer('', null), false);
 });
 
 test('device list hides repeated disconnected names but keeps connected destinations distinct', () => {

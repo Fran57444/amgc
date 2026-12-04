@@ -190,33 +190,82 @@ export async function getOfflineMediaIndex() {
 }
 
 export async function getOfflineAudioSongIds(isCurrentSource = null) {
-    const mediaIndex = await getOfflineMediaIndex();
-    const songIds = new Set();
-    for (const [key, sourceUrl] of mediaIndex) {
-        const match = /^song:(.+):audio$/.exec(key);
-        if (match && (!isCurrentSource || isCurrentSource(match[1], sourceUrl))) {
-            songIds.add(match[1]);
-        }
-    }
-    return songIds;
+    const database = await openDatabase();
+    return new Promise((resolve, reject) => {
+        const transaction = database.transaction('media', 'readonly');
+        const request = transaction.objectStore('media').openCursor();
+        const songIds = new Set();
+        request.onsuccess = () => {
+            const cursor = request.result;
+            if (!cursor) {
+                resolve(songIds);
+                return;
+            }
+            const record = cursor.value;
+            const match = /^song:(.+):audio$/.exec(String(record.key || ''));
+            try {
+                if (
+                    match
+                    && isOfflineModeAudioRecord(record)
+                    && (!isCurrentSource || isCurrentSource(match[1], record.sourceUrl || ''))
+                ) {
+                    songIds.add(match[1]);
+                }
+                cursor.continue();
+            } catch (error) {
+                reject(error);
+            }
+        };
+        request.onerror = () => reject(request.error || new Error('No se pudo leer el índice offline.'));
+        transaction.onerror = () => reject(transaction.error || new Error('No se pudo leer el índice offline.'));
+    });
 }
 
-export async function saveOfflineMedia(key, blob, contentType = '', sourceUrl = '') {
+export function isOfflineModeAudioRecord(record) {
+    return Boolean(
+        /^song:.+:audio$/.test(record?.key || '')
+        && record.offlineMode === true
+    );
+}
+
+export async function markOfflineMediaForOfflineMode(key) {
+    const database = await openDatabase();
+    return new Promise((resolve, reject) => {
+        const transaction = database.transaction('media', 'readwrite');
+        const store = transaction.objectStore('media');
+        const request = store.get(key);
+        let found = false;
+        request.onsuccess = () => {
+            const record = request.result;
+            if (!record) return;
+            found = true;
+            if (record.offlineMode !== true) store.put({ ...record, offlineMode: true });
+        };
+        request.onerror = () => reject(request.error || new Error('No se pudo actualizar la caché offline.'));
+        transaction.oncomplete = () => resolve(found);
+        transaction.onerror = () => reject(transaction.error || new Error('No se pudo actualizar la caché offline.'));
+        transaction.onabort = () => reject(transaction.error || new Error('Se canceló la actualización de la caché offline.'));
+    });
+}
+
+export async function saveOfflineMedia(key, blob, contentType = '', sourceUrl = '', offlineMode = false) {
     return writeRecord('media', {
         key,
         blob,
         contentType,
         sourceUrl,
+        offlineMode,
         updatedAt: Date.now()
     });
 }
 
-export async function saveOfflineMediaFile(key, localPath, contentType = '', sourceUrl = '') {
+export async function saveOfflineMediaFile(key, localPath, contentType = '', sourceUrl = '', offlineMode = false) {
     return writeRecord('media', {
         key,
         localPath,
         contentType,
         sourceUrl,
+        offlineMode,
         updatedAt: Date.now()
     });
 }

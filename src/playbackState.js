@@ -8,6 +8,19 @@ export function shouldRetryPendingPlaybackTakeover({ playback, devices = [], dev
   ));
 }
 
+export function isStaleDeferredPlaybackOwnerUpdate(update, transferId, deviceId) {
+  const playback = update?.playback;
+  return Boolean(
+    transferId
+    && playback?.transferId === transferId
+    && playback.deviceId !== deviceId
+  );
+}
+
+export function isNewPlaybackTransfer(transferId, activeTransferId) {
+  return Boolean(transferId) && transferId !== activeTransferId;
+}
+
 export function normalizePlaybackDeviceList(devices = []) {
   const sortedDevices = [...devices].sort((first, second) => (
     Number(second.isConnected === true) - Number(first.isConnected === true)
