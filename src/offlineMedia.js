@@ -76,7 +76,7 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
     async function getOfflineObjectUrl(key, expectedSource = '') {
         releaseRetiredObjectUrls();
         const record = await getOfflineMedia(key);
-        if (!record?.blob) return null;
+        if (!record?.blob || record.blob.size <= 0) return null;
         if (expectedSource && record.sourceUrl
             && !sameMediaSource(record.sourceUrl, getOfflineResourceUrl(expectedSource))) return null;
         if (objectUrls.has(key)) return objectUrls.get(key);
@@ -104,7 +104,8 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
     }
 
     async function getOfflineImageUrl(resourceType, id, kind, key) {
-        if (!(await getOfflineMedia(key))?.blob) return '';
+        const record = await getOfflineMedia(key);
+        if (!record?.blob || record.blob.size <= 0) return '';
         if (navigator.serviceWorker?.controller) {
             return `/__offline/${resourceType}/${encodeURIComponent(String(id))}/${kind}`;
         }
@@ -138,7 +139,7 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
     async function cacheRemoteResource(key, resourceUrl, offlineMode = false) {
         const resolvedUrl = getOfflineResourceUrl(resourceUrl);
         const existing = await getOfflineMedia(key);
-        if (existing?.sourceUrl === resolvedUrl) {
+        if (existing?.blob?.size > 0 && existing.sourceUrl === resolvedUrl) {
             if (offlineMode && /^song:.+:audio$/.test(key)) {
                 await markOfflineMediaForOfflineMode(key);
             }
@@ -206,7 +207,7 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
 
     async function isOfflineResourceCached(key, resourceUrl) {
         const record = await getOfflineMedia(key);
-        return Boolean(record?.blob
+        return Boolean(record?.blob?.size > 0
             && sameMediaSource(record.sourceUrl, getOfflineResourceUrl(resourceUrl)));
     }
 

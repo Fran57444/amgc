@@ -13,6 +13,7 @@ import {
 } from './offlineStore.js';
 import { createOfflineMediaManager } from './offlineMedia.js';
 import { createSongListRenderer } from './songList.js';
+import { getMusicCatalogSignature } from './catalogSignature.js';
 import {
     applyAccountQueueAdvance,
     createPlaybackNavigationQueue,
@@ -211,7 +212,7 @@ export function initMusicPlayer() {
     let isLoggingOut = false;
     let offlineOnly = false;
     let offlineModeEnabled = false;
-    let provisionalDesktopSession = false;
+    let provisionalCachedSession = false;
     let desktopSavedSessionValidated = false;
     let offlineDownloadPopupTimer = null;
     let offlineRecoveryTimer = null;
@@ -292,6 +293,14 @@ export function initMusicPlayer() {
             else bottomBarCover.removeAttribute('src');
         }
     };
+    const loadAccountData = async () => {
+        await Promise.all([
+            fetchMusicData({ skipOfflineResourceSync: true }),
+            loadFriends({ skipOfflineResourceSync: true }),
+            loadPlaylists({ skipOfflineResourceSync: true })
+        ]);
+        if (offlineModeEnabled && !offlineOnly) await syncOfflineResources();
+    };
     let realtimeConnectedBefore = false;
     let skipNextRealtimeReconciliation = false;
     const profilePlaylistCache = new Map();
@@ -302,7 +311,7 @@ export function initMusicPlayer() {
         if (isPlaylistViewMode && activePlaylistId) openPlaylistView(activePlaylistId);
     });
     socket.off('songCatalogChanged').on('songCatalogChanged', async () => {
-        await fetchMusicData();
+        await fetchMusicData({ skipOfflineResourceSync: true });
         if (isPlaylistViewMode && activePlaylistId) openPlaylistView(activePlaylistId);
         if (generalQueueAnchorTrackId) {
             const anchorTrack = playlist.find(track => String(track._id) === generalQueueAnchorTrackId);
@@ -311,7 +320,7 @@ export function initMusicPlayer() {
         renderQueue();
         if (isLyricsMode) updateLyricsView();
         if (isProfileMode) renderProfile();
-        syncOfflineResources();
+        await syncOfflineResources();
     });
     socket.off('songSuggestionsChanged').on('songSuggestionsChanged', () => {
         void loadSongSuggestions();
@@ -445,7 +454,7 @@ export function initMusicPlayer() {
     });
     socket.off('accountRemoved').on('accountRemoved', () => {
         accessToken = '';
-        provisionalDesktopSession = false;
+        provisionalCachedSession = false;
         desktopSavedSessionValidated = false;
         localStorage.removeItem(accessTokenStorageKey);
         socket.disconnect();
@@ -481,9 +490,8 @@ export function initMusicPlayer() {
                 await loadSecretPhrases(updatedUser);
                 syncAccessControls();
                 await syncOfflineListening();
-                await Promise.all([fetchMusicData(), loadPlaylists(), loadFriends()]);
+                await loadAccountData();
                 if (isProfileMode) renderProfile();
-                if (offlineModeEnabled) await syncOfflineResources();
             } catch (error) {
                 console.warn('No se pudo reconciliar el estado tras reconectar.', error);
             }
@@ -556,7 +564,7 @@ export function initMusicPlayer() {
         }
         if (response.status === 401 && !String(url).includes('/auth/login')) {
             accessToken = '';
-            provisionalDesktopSession = false;
+            provisionalCachedSession = false;
             desktopSavedSessionValidated = false;
             localStorage.removeItem(accessTokenStorageKey);
             localStorage.removeItem('amgc-user');
@@ -643,7 +651,7 @@ export function initMusicPlayer() {
             });
             if (response.status === 401) {
                 accessToken = '';
-                provisionalDesktopSession = false;
+                provisionalCachedSession = false;
                 desktopSavedSessionValidated = false;
                 localStorage.removeItem(accessTokenStorageKey);
                 if (offlineRecoveryTimer) {
@@ -660,7 +668,7 @@ export function initMusicPlayer() {
             setStoredUser(updatedUser);
             saveCachedOfflineUser(updatedUser);
             offlineOnly = false;
-            provisionalDesktopSession = false;
+            provisionalCachedSession = false;
             syncOfflineStatusIndicators();
             syncAccessControls();
             if (isProfileMode) renderProfile();
@@ -677,8 +685,7 @@ export function initMusicPlayer() {
             }
             skipNextRealtimeReconciliation = true;
             connectRealtime();
-            await Promise.all([fetchMusicData(), loadFriends(), loadPlaylists()]);
-            await syncOfflineResources();
+            await loadAccountData();
             if (isProfileMode) renderProfile();
             return true;
         } catch (error) {
@@ -3264,8 +3271,7 @@ export function initMusicPlayer() {
         try {
             let trackIndex = playlist.findIndex(track => String(track._id || track.id) === requestedSongId);
             if (trackIndex < 0 && !offlineOnly && navigator.onLine) {
-                const refreshedLibrary = await fetchJsonWithRetry(`${API_URL}/songs`);
-                playlist = Array.isArray(refreshedLibrary?.songs) ? refreshedLibrary.songs : [];
+                await fetchMusicData({ skipPlaybackRestore: true });
                 trackIndex = playlist.findIndex(track => String(track._id || track.id) === requestedSongId);
             }
             if (trackIndex < 0) {
@@ -6247,10 +6253,12 @@ export function initMusicPlayer() {
         updateOfflineCacheStatus('Sin conexión. Inicia sesión con la contraseña de este dispositivo para abrir el contenido guardado.');
     } else if (currentSavedUser && accessToken) {
         if (authUsername) authUsername.value = currentSavedUser.username || '';
-        const canStartFromDesktopCache = window.amgcDesktop?.isDesktopApp === true
+        const canStartFromCachedSession = (
+            window.amgcDesktop?.isDesktopApp === true || navigator.onLine
+        )
             && isOfflineEnabledFor(currentSavedUser._id);
-        const restoreDesktopCachedSession = async () => {
-            if (!canStartFromDesktopCache) return false;
+        const restoreCachedSession = async () => {
+            if (!canStartFromCachedSession) return false;
             let cachedLibrary;
             let cachedPlaylists;
             try {
@@ -6259,17 +6267,20 @@ export function initMusicPlayer() {
                     getOfflinePlaylists(currentSavedUser._id)
                 ]);
             } catch (error) {
-                console.warn('No se pudo abrir la biblioteca local antes de validar Render.', error);
+                console.warn('No se pudo abrir la biblioteca local antes de validar la sesión.', error);
                 return false;
             }
             if (!cachedLibrary) return false;
 
-            provisionalDesktopSession = true;
+            provisionalCachedSession = true;
             offlineOnly = true;
             offlineModeEnabled = true;
             setStoredUser(currentSavedUser);
             if (offlineModeToggle) offlineModeToggle.checked = true;
-            playlist = cachedLibrary.songs || [];
+            playlist = Array.isArray(cachedLibrary.songs) ? cachedLibrary.songs : [];
+            musicCatalogUserId = String(currentSavedUser._id);
+            musicCatalogLoaded = true;
+            musicCatalogSignature = getMusicCatalogSignature(playlist);
             renderAllSongs();
             userPlaylists = cachedPlaylists?.playlists || [];
             try {
@@ -6291,17 +6302,17 @@ export function initMusicPlayer() {
             return true;
         };
         const restoreSession = async () => {
-            if (canStartFromDesktopCache) {
+            if (canStartFromCachedSession) {
                 offlineOnly = true;
                 offlineModeEnabled = true;
                 if (offlineModeToggle) offlineModeToggle.checked = true;
-                await restoreDesktopCachedSession();
-                if (!provisionalDesktopSession) {
+                await restoreCachedSession();
+                if (!provisionalCachedSession) {
                     offlineOnly = false;
                     offlineModeEnabled = isOfflineEnabledFor(currentSavedUser._id);
                 }
             }
-            const authController = provisionalDesktopSession ? new AbortController() : null;
+            const authController = provisionalCachedSession ? new AbortController() : null;
             const authTimeout = authController
                 ? setTimeout(() => authController.abort(), 15000)
                 : null;
@@ -6309,7 +6320,7 @@ export function initMusicPlayer() {
                 const response = await apiFetch(
                     `${API_URL}/auth/me`,
                     authController ? { signal: authController.signal } : {},
-                    provisionalDesktopSession
+                    provisionalCachedSession
                 );
                 if (authTimeout) clearTimeout(authTimeout);
                 if (!response.ok) {
@@ -6328,7 +6339,7 @@ export function initMusicPlayer() {
                 saveCachedOfflineUser(restoredUser);
                 isLoggingOut = false;
                 offlineOnly = false;
-                provisionalDesktopSession = false;
+                provisionalCachedSession = false;
                 offlineModeEnabled = isOfflineEnabledFor(restoredUser._id);
                 if (offlineModeToggle) offlineModeToggle.checked = offlineModeEnabled;
                 if (offlineRecoveryTimer) {
@@ -6342,17 +6353,16 @@ export function initMusicPlayer() {
                 syncAccessControls();
                 if (canCurrentUser('manage_users')) void loadAdminUsers();
                 startRealtime();
-                fetchMusicData();
-                loadPlaylists();
-                loadFriends();
-                if (offlineModeEnabled) syncOfflineResources();
+                void loadAccountData().catch(error => {
+                    console.error('No se pudieron cargar los datos de la cuenta.', error);
+                });
                 if (authTitle) authTitle.textContent = `Bienvenido, ${restoredUser.username}`;
                 hideAuthOverlay();
             } catch (error) {
                 console.error('No se pudo restaurar la sesión guardada.', error);
                 if (authTimeout) clearTimeout(authTimeout);
                 if (desktopSavedSessionValidated) return;
-                if (provisionalDesktopSession && accessToken) {
+                if (provisionalCachedSession && accessToken) {
                     offlineOnly = true;
                     syncOfflineStatusIndicators();
                     startOfflineRecoveryTimer();
@@ -6361,7 +6371,7 @@ export function initMusicPlayer() {
                     );
                     return;
                 }
-                provisionalDesktopSession = false;
+                provisionalCachedSession = false;
                 offlineOnly = false;
                 showAuthOverlay();
                 if (authError) {
@@ -6374,7 +6384,7 @@ export function initMusicPlayer() {
         void restoreSession();
     } else {
         accessToken = '';
-        provisionalDesktopSession = false;
+        provisionalCachedSession = false;
         desktopSavedSessionValidated = false;
         localStorage.removeItem(accessTokenStorageKey);
         if (currentSavedUser) setStoredUser(null);
@@ -6395,7 +6405,7 @@ export function initMusicPlayer() {
             stopRealtime();
             playbackActivityUserId = null;
             accessToken = '';
-            provisionalDesktopSession = false;
+            provisionalCachedSession = false;
             desktopSavedSessionValidated = false;
             localStorage.removeItem(accessTokenStorageKey);
             offlineOnly = false;
@@ -6506,10 +6516,9 @@ export function initMusicPlayer() {
                 syncAccessControls();
                 if (canCurrentUser('manage_users')) void loadAdminUsers();
                 startRealtime();
-                fetchMusicData();
-                loadPlaylists();
-                loadFriends();
-                if (offlineModeEnabled) syncOfflineResources();
+                void loadAccountData().catch(error => {
+                    console.error('No se pudieron cargar los datos de la cuenta.', error);
+                });
                 if (authTitle) authTitle.textContent = `Bienvenido, ${result.username}`;
                 hideAuthOverlay();
             } catch (error) {
@@ -6527,7 +6536,7 @@ export function initMusicPlayer() {
                     offlineOnly = true;
                     offlineModeEnabled = true;
                     accessToken = '';
-                    provisionalDesktopSession = false;
+                    provisionalCachedSession = false;
                     desktopSavedSessionValidated = false;
                     setStoredUser(offlineUser);
                     syncOfflineStatusIndicators();
@@ -6595,9 +6604,12 @@ export function initMusicPlayer() {
                 return;
             }
             updateOfflineCacheStatus('Actualizando catálogo y preparando descargas offline…');
-            await Promise.all([fetchMusicData(), loadFriends()]);
-            await loadPlaylists();
-            await syncOfflineResources();
+            try {
+                await loadAccountData();
+            } catch (error) {
+                console.error('No se pudieron actualizar los datos offline.', error);
+                updateOfflineCacheStatus(`No se pudieron actualizar los datos offline: ${error.message}`);
+            }
         });
     }
 
@@ -7463,7 +7475,7 @@ export function initMusicPlayer() {
         renderSidebarPlaylists();
     }
 
-    async function loadPlaylists() {
+    async function loadPlaylists({ skipOfflineResourceSync = false } = {}) {
         const requestSequence = ++playlistsRequestSequence;
         const user = getStoredUser();
         const isCurrentRequest = () => (
@@ -7536,7 +7548,7 @@ export function initMusicPlayer() {
             renderSidebarPlaylists();
             renderProfile();
             void syncPendingPlaylistAdds();
-            syncOfflineResources();
+            if (!skipOfflineResourceSync) syncOfflineResources();
         } catch (e) {
             if (!isCurrentRequest()) return;
             console.warn(e);
@@ -7662,7 +7674,10 @@ export function initMusicPlayer() {
     }
 
     let musicDataRequestSequence = 0;
-    async function fetchMusicData() {
+    async function fetchMusicData({
+        skipOfflineResourceSync = false,
+        skipPlaybackRestore = false
+    } = {}) {
         const requestSequence = ++musicDataRequestSequence;
         const playbackLoadTokenAtRequestStart = audioSourceLoadToken;
         const userAtRequestStart = getStoredUser();
@@ -7693,7 +7708,7 @@ export function initMusicPlayer() {
         const wasPlayingBeforeRefresh = ownsCurrentPlayback && !audio.paused && !audio.ended;
         let libraryLoaded = false;
         let catalogChanged = false;
-        let catalogAppliedFromCache = false;
+        let catalogNeedsFinalRender = false;
         let cachedLibrary = null;
         if (!musicCatalogLoaded && inlineSpinner) inlineSpinner.style.display = 'block';
         if (!musicCatalogLoaded && perroGif) perroGif.style.display = 'none';
@@ -7707,10 +7722,10 @@ export function initMusicPlayer() {
                 }
                 if (requestSequence !== musicDataRequestSequence) return;
                 if (cachedLibrary && (!musicCatalogLoaded || offlineOnly || !navigator.onLine)) {
-                    playlist = cachedLibrary.songs || [];
+                    playlist = Array.isArray(cachedLibrary.songs) ? cachedLibrary.songs : [];
+                    musicCatalogSignature = getMusicCatalogSignature(playlist);
                     libraryLoaded = true;
                     musicCatalogLoaded = true;
-                    catalogAppliedFromCache = true;
                     renderAllSongs();
                     await hydrateOfflineSongCovers(playlist);
                     if (requestSequence !== musicDataRequestSequence) return;
@@ -7719,7 +7734,7 @@ export function initMusicPlayer() {
             }
             if (offlineOnly || !navigator.onLine) {
                 if (cachedLibrary) {
-                    playlist = cachedLibrary.songs || [];
+                    playlist = Array.isArray(cachedLibrary.songs) ? cachedLibrary.songs : [];
                     libraryLoaded = true;
                     if (!playlist.length) updateOfflineCacheStatus('No hay canciones guardadas en este dispositivo.');
                 }
@@ -7727,7 +7742,7 @@ export function initMusicPlayer() {
                 const data = await fetchJsonWithRetry(`${API_URL}/songs`);
                 if (requestSequence !== musicDataRequestSequence) return;
                 const nextPlaylist = Array.isArray(data?.songs) ? data.songs : [];
-                const nextSignature = JSON.stringify(nextPlaylist);
+                const nextSignature = getMusicCatalogSignature(nextPlaylist);
                 catalogChanged = nextSignature !== musicCatalogSignature;
                 if (catalogChanged) playlist = nextPlaylist;
                 libraryLoaded = true;
@@ -7760,17 +7775,28 @@ export function initMusicPlayer() {
                     updateOfflineCacheStatus(`No se pudo leer el catálogo guardado: ${cacheError.message}`);
                 }
             }
+            if (
+                requestSequence !== musicDataRequestSequence
+                || String(getStoredUser()?._id || '') !== requestUserId
+            ) return;
             if (cachedLibrary) {
+                const offlineSongs = Array.isArray(cachedLibrary.songs) ? cachedLibrary.songs : [];
+                await hydrateOfflineSongCovers(offlineSongs);
+                if (
+                    requestSequence !== musicDataRequestSequence
+                    || String(getStoredUser()?._id || '') !== requestUserId
+                ) return;
                 offlineOnly = true;
                 syncOfflineStatusIndicators();
                 socket.disconnect();
                 startOfflineRecoveryTimer();
                 setStoredUser(cachedUser);
-                playlist = cachedLibrary.songs || [];
+                playlist = offlineSongs;
                 libraryLoaded = true;
                 musicCatalogLoaded = true;
-                catalogAppliedFromCache = true;
-                await hydrateOfflineSongCovers(playlist);
+                musicCatalogUserId = requestUserId;
+                musicCatalogSignature = getMusicCatalogSignature(offlineSongs);
+                catalogNeedsFinalRender = true;
                 hideAuthOverlay();
                 updateOfflineCacheStatus('Sin conexión: reproduciendo el catálogo guardado en este dispositivo.');
             }
@@ -7845,7 +7871,7 @@ export function initMusicPlayer() {
             }
         }
         await refreshOfflineAudioAvailability();
-        if (catalogChanged || catalogAppliedFromCache || !musicCatalogSignature) renderAllSongs();
+        if (catalogChanged || catalogNeedsFinalRender) renderAllSongs();
         const refreshedCurrentTrack = selectedTrackId
             ? playlist.find(track => String(track._id) === String(selectedTrackId))
             : null;
@@ -7902,6 +7928,7 @@ export function initMusicPlayer() {
             && !audio.src
             && playbackLoadTokenAtRequestStart === audioSourceLoadToken
             && userAtRequestStart?._id
+            && !skipPlaybackRestore
         ) {
             const user = userAtRequestStart;
             let savedPlayback = null;
@@ -7987,7 +8014,7 @@ export function initMusicPlayer() {
                 }
             }
         }
-        syncOfflineResources();
+        if (!skipOfflineResourceSync) syncOfflineResources();
     }
 
     document.addEventListener('click', (e) => {
@@ -9191,6 +9218,7 @@ export function initMusicPlayer() {
             !playbackOwnerConfirmed
             || getRemotePlaybackSession()
             || sharedQueueSessionId
+            || playbackNavigationSideEffectsPending
             || (accountQueuePendingIds && !allowPending)
             || !socket.connected
         ) {

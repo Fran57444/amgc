@@ -182,7 +182,9 @@ export async function getOfflineMediaIndex() {
                 resolve(records);
                 return;
             }
-            records.set(cursor.value.key, cursor.value.sourceUrl || '');
+            if (cursor.value.blob?.size > 0) {
+                records.set(cursor.value.key, cursor.value.sourceUrl || '');
+            }
             cursor.continue();
         };
         request.onerror = () => reject(request.error || new Error('No se pudo leer el índice offline.'));
@@ -225,6 +227,7 @@ export function isOfflineModeAudioRecord(record) {
     return Boolean(
         /^song:.+:audio$/.test(record?.key || '')
         && record.offlineMode === true
+        && record.blob?.size > 0
     );
 }
 
@@ -237,7 +240,7 @@ export async function markOfflineMediaForOfflineMode(key) {
         let found = false;
         request.onsuccess = () => {
             const record = request.result;
-            if (!record) return;
+            if (!record?.blob || record.blob.size <= 0) return;
             found = true;
             if (record.offlineMode !== true) store.put({ ...record, offlineMode: true });
         };

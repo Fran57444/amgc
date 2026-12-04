@@ -82,7 +82,7 @@ self.addEventListener('fetch', event => {
             const key = `${resourceType}:${id}:${mediaType}`;
             try {
                 const blob = await readOfflineMedia(key);
-                if (blob) {
+                if (blob?.size > 0) {
                     return new Response(blob, {
                         headers: {
                             'Content-Type': blob.type || 'application/octet-stream',
