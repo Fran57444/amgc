@@ -13611,19 +13611,12 @@ export function initMusicPlayer() {
                 : [
                 ...customQueue.map((track, position) => ({ track, position }))
             ];
-        const activeQueuePlaylist = activePlaylistId
-            ? userPlaylists.find(playlistItem => playlistItem.id === activePlaylistId)
-            : null;
         const sourceTracks = isLocalQueue
             ? sharedQueueJamActive
                 ? activeQueueTracks
-                : activeQueuePlaylist
-                    ? activeQueuePlaylist.tracks
-                        .map(track => playlist.find(main => String(main._id || main.id) === String(track._id || track.id)))
-                        .filter(Boolean)
-                    : queueName === 'GENERAL'
-                        ? playlist
-                        : activeQueueTracks
+                : queueName === 'GENERAL'
+                    ? playlist
+                    : activeQueueTracks
             : [];
         const allSourceIndices = isLocalQueue
             ? sourceTracks
@@ -14655,7 +14648,7 @@ export function initMusicPlayer() {
         if (matchingAction) {
             e.preventDefault();
             if (matchingAction === 'search') {
-                setAllSongsView(true, { preserveQueue: true });
+                setAllSongsView(true);
                 requestAnimationFrame(() => allSongsSearch?.focus({ preventScroll: true }));
             } else if (matchingAction === 'toggle') {
                 btnPlayPause?.click();
@@ -14748,7 +14741,7 @@ export function initMusicPlayer() {
     updatePlaybackDevicePickerIcons();
     renderPlaybackDevicePicker();
 
-    function setAllSongsView(forceOpen = false, { preserveQueue = false } = {}) {
+    function setAllSongsView(forceOpen = false) {
         isAllSongsMode = forceOpen ? true : !isAllSongsMode;
         isAdminMode = false;
         isSettingsMode = false;
@@ -14760,11 +14753,6 @@ export function initMusicPlayer() {
 
         if (isAllSongsMode) {
             activePlaylistId = null;
-            if (!preserveQueue) {
-                activeQueueTracks = [...playlist];
-                playbackHistory = [];
-                unplayedIndices = [];
-            }
         }
         updateBackgroundAndViews();
         closeSidebar();
