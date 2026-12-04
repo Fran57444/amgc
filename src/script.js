@@ -9091,12 +9091,17 @@ export function initMusicPlayer() {
             && sourceAdvanceCount > 0
             && accountQueueSourceIds.slice(sourceAdvanceCount).join(',') === sourceSongIds.join(',');
         if (!force && isSourceAdvance) {
+            accountQueueSnapshotSignature = signature;
             return new Promise(resolve => {
                 socket.timeout(10000).emit(
                     'accountQueueAdvance',
                     { revision: accountQueueRevision, count: 0, sourceCount: sourceAdvanceCount },
                     (timeoutError, response) => {
                         if (response?.success && !response.stale) {
+                            if (accountQueueSnapshotSignature !== signature) {
+                                resolve(true);
+                                return;
+                            }
                             if (Number.isInteger(response.revision)) accountQueueRevision = response.revision;
                             accountQueueSourceIds = sourceSongIds;
                             accountQueueSnapshotSignature = signature;
@@ -13351,7 +13356,13 @@ export function initMusicPlayer() {
         const remotePlayback = getRemotePlaybackSession();
         if (!isQueueOpen) {
             if (syncShared) publishSharedQueueSnapshot();
-            if (syncAccount && !remotePlayback && !listeningTogetherUserId && !sharedQueueSessionId && getCurrentTrack()) {
+            if (
+                syncAccount
+                && !remotePlayback
+                && !listeningTogetherUserId
+                && !sharedQueueSessionId
+                && getCurrentTrack()
+            ) {
                 publishAccountQueueSnapshot();
             }
             return;
@@ -13626,12 +13637,26 @@ export function initMusicPlayer() {
         }
         queueList.scrollTop = previousQueueScrollTop;
         if (syncShared) publishSharedQueueSnapshot();
-        if (syncAccount && !remotePlayback && !listeningTogetherUserId && !sharedQueueSessionId && currentTrack) {
+        if (
+            syncAccount
+            && !remotePlayback
+            && !listeningTogetherUserId
+            && !sharedQueueSessionId
+            && currentTrack
+        ) {
             publishAccountQueueSnapshot();
         }
     }
 
-    function loadAndPlayTrack(index, source = 'regular', shouldPlay = true, restoreTime = 0, forceLocal = false) {
+    function loadAndPlayTrack(
+        index,
+        source = 'regular',
+        shouldPlay = true,
+        restoreTime = 0,
+        forceLocal = false,
+        { syncQueue = true, refreshQueue = true } = {}
+    ) {
+        if (syncQueue) pendingPlaybackNavigationSnapshot = null;
         if (shouldPlay && getRemotePlaybackSession() && !forceLocal) {
             const remoteTrack = playlist[index];
             if (remoteTrack) return requestRemotePlaybackControl('playTrack', { songId: String(remoteTrack._id) });
@@ -13792,7 +13817,9 @@ export function initMusicPlayer() {
         bottomBarCover.alt = trackCover ? '' : 'SIN IMG';
         bottomBarCover.classList.toggle('no-image', !trackCover);
         updateVolumeSliderUI(currentVolume); 
-        renderQueue(); 
+        if (refreshQueue) {
+            renderQueue({ syncAccount: syncQueue, syncShared: syncQueue });
+        }
         showPlayerPopup(track);
         updateCurrentLyric(track, 0);
         if (isLyricsMode) updateLyricsView();
@@ -13906,7 +13933,10 @@ export function initMusicPlayer() {
             playbackHistory.push({ index: previousIndex, source: previousSource });
         }
         consumeQueue();
-        const playbackPromise = loadAndPlayTrack(index, source);
+        const playbackPromise = loadAndPlayTrack(index, source, true, 0, false, {
+            syncQueue: false,
+            refreshQueue: false
+        });
         navigationSnapshot.loadToken = audioSourceLoadToken;
         const started = await playbackPromise;
         if (!isCurrent()) return false;
@@ -13965,7 +13995,14 @@ export function initMusicPlayer() {
             }
         }
         const loadToken = audioSourceLoadToken;
-        const playbackPromise = loadAndPlayTrack(previous.index, previous.source);
+        const playbackPromise = loadAndPlayTrack(
+            previous.index,
+            previous.source,
+            true,
+            0,
+            false,
+            { syncQueue: false, refreshQueue: false }
+        );
         navigationSnapshot.loadToken = audioSourceLoadToken;
         const loaded = await playbackPromise;
         if (!isCurrent()) return false;
