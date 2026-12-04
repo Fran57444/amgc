@@ -7,3 +7,104 @@ export function shouldRetryPendingPlaybackTakeover({ playback, devices = [], dev
     && device.isConnected === true
   ));
 }
+
+export function normalizePlaybackDeviceList(devices = []) {
+  const sortedDevices = [...devices].sort((first, second) => (
+    Number(second.isConnected === true) - Number(first.isConnected === true)
+    || (Date.parse(second.lastSeenAt || '') || 0) - (Date.parse(first.lastSeenAt || '') || 0)
+    || String(first.deviceId || '').localeCompare(String(second.deviceId || ''))
+  ));
+  const getName = device => {
+    const name = typeof device.deviceName === 'string'
+      ? device.deviceName.normalize('NFKC').replace(/\s+/g, ' ').trim()
+      : '';
+    return name || `Dispositivo · ${String(device.deviceId || '').slice(-6).toUpperCase()}`;
+  };
+  const getNameKey = device => (
+    `${device.deviceType || 'unknown'}:${getName(device).toLocaleLowerCase()}`
+  );
+  const connectedNameCounts = new Map();
+  for (const device of sortedDevices) {
+    if (device.isConnected !== true) continue;
+    const key = getNameKey(device);
+    connectedNameCounts.set(key, (connectedNameCounts.get(key) || 0) + 1);
+  }
+
+  const disconnectedGroups = new Map();
+  const visibleDevices = [];
+  for (const device of sortedDevices) {
+    const key = getNameKey(device);
+    const connected = device.isConnected === true;
+    if (connected) {
+      const deviceName = getName(device);
+      visibleDevices.push({
+        ...device,
+        deviceName: connectedNameCounts.get(key) > 1
+          ? `${deviceName} · ${String(device.deviceId || '').slice(-6).toUpperCase()}`
+          : deviceName
+      });
+      continue;
+    }
+
+    if (connectedNameCounts.has(key)) continue;
+    let group = disconnectedGroups.get(key);
+    if (!group) {
+      group = {
+        ...device,
+        deviceName: getName(device),
+        duplicateDeviceIds: []
+      };
+      disconnectedGroups.set(key, group);
+      visibleDevices.push(group);
+    }
+    group.duplicateDeviceIds.push(String(device.deviceId));
+  }
+
+  return visibleDevices.map(device => {
+    if (!Array.isArray(device.duplicateDeviceIds)) return device;
+    const duplicateCount = device.duplicateDeviceIds.length;
+    return {
+      ...device,
+      deviceName: duplicateCount > 1
+        ? `${device.deviceName} · ${duplicateCount} registros`
+        : device.deviceName,
+      duplicateCount
+    };
+  });
+}
+
+export function createPlaybackTransferSingleFlight() {
+  const inFlightTransfers = new Map();
+  const completedTransfers = new Map();
+  const completedTransferTtlMs = 60000;
+  const completedTransferLimit = 32;
+
+  return (transferId, operation) => {
+    const key = String(transferId || '');
+    if (!key) return Promise.resolve().then(operation);
+
+    const now = Date.now();
+    for (const [completedId, completed] of completedTransfers) {
+      if (now - completed.completedAt >= completedTransferTtlMs) {
+        completedTransfers.delete(completedId);
+      }
+    }
+    const completed = completedTransfers.get(key);
+    if (completed) return Promise.resolve(completed.result);
+
+    const existing = inFlightTransfers.get(key);
+    if (existing) return existing;
+
+    const promise = Promise.resolve().then(operation).then(result => {
+      completedTransfers.set(key, { result, completedAt: Date.now() });
+      while (completedTransfers.size > completedTransferLimit) {
+        completedTransfers.delete(completedTransfers.keys().next().value);
+      }
+      return result;
+    });
+    inFlightTransfers.set(key, promise);
+    return promise.finally(() => {
+      if (inFlightTransfers.get(key) === promise) inFlightTransfers.delete(key);
+    });
+  };
+}

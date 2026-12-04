@@ -14,7 +14,10 @@ import {
 import { createOfflineMediaManager } from './offlineMedia.js';
 import { createSongListRenderer } from './songList.js';
 import { getQueueAdvanceCount, isCurrentAccountQueuePlayRequest } from './playbackQueue.js';
-import { shouldRetryPendingPlaybackTakeover } from './playbackState.js';
+import {
+    createPlaybackTransferSingleFlight,
+    shouldRetryPendingPlaybackTakeover
+} from './playbackState.js';
 import { fetchSpotifyLikedTracksPage } from './spotifyClient.js';
 import {
     formatPlaybackRelativeTime,
@@ -226,6 +229,10 @@ export function initMusicPlayer() {
     let activePlaybackTransferId = null;
     let activePlaybackTransferUserId = null;
     let isActivatingPlaybackTransfer = false;
+    const runPlaybackTransferOnce = createPlaybackTransferSingleFlight();
+    let playbackDeviceSnapshotPromise = null;
+    let lastPlaybackDeviceSnapshot = null;
+    let lastPlaybackDeviceSnapshotAt = 0;
     const socket = io(import.meta.env.VITE_SOCKET_URL || window.location.origin, {
         autoConnect: false,
         transports: ['websocket', 'polling'],
@@ -3045,7 +3052,7 @@ export function initMusicPlayer() {
         playbackDeviceTriggers.forEach(trigger => trigger.setAttribute('aria-expanded', String(open)));
         if (open) {
             renderPlaybackDevicePicker();
-            requestPlaybackDeviceSnapshot();
+            requestPlaybackDeviceSnapshot({ cacheForMs: 5000 });
         }
     }
 
@@ -3064,9 +3071,19 @@ export function initMusicPlayer() {
         syncAccountQueue();
     }
 
-    function requestPlaybackDeviceSnapshot() {
+    function requestPlaybackDeviceSnapshot({ cacheForMs = 0 } = {}) {
         if (!socket.connected) return Promise.resolve(null);
-        return getDesktopDeviceNameForRegistration().then(deviceName => {
+        const userId = String(getStoredUser()?._id || '');
+        if (
+            cacheForMs > 0
+            && lastPlaybackDeviceSnapshot
+            && lastPlaybackDeviceSnapshot.userId === userId
+            && Date.now() - lastPlaybackDeviceSnapshotAt < cacheForMs
+        ) {
+            return Promise.resolve(lastPlaybackDeviceSnapshot);
+        }
+        if (playbackDeviceSnapshotPromise) return playbackDeviceSnapshotPromise;
+        const request = getDesktopDeviceNameForRegistration().then(deviceName => {
             if (!socket.connected) return null;
             return new Promise(resolve => {
                 socket.timeout(15000).emit('playbackStateRequest', {
@@ -3095,6 +3112,19 @@ export function initMusicPlayer() {
             console.warn('No se pudo actualizar la lista de dispositivos de reproducción.', error);
             return null;
         });
+        const trackedRequest = request.then(response => {
+            if (response?.success === true && response.userId === userId) {
+                lastPlaybackDeviceSnapshot = response;
+                lastPlaybackDeviceSnapshotAt = Date.now();
+            }
+            return response;
+        }).finally(() => {
+            if (playbackDeviceSnapshotPromise === trackedRequest) {
+                playbackDeviceSnapshotPromise = null;
+            }
+        });
+        playbackDeviceSnapshotPromise = trackedRequest;
+        return trackedRequest;
     }
 
     async function transferPlaybackToDevice(targetDeviceId) {
@@ -3124,26 +3154,33 @@ export function initMusicPlayer() {
     }
 
     async function removePlaybackDevice(device) {
+        const deviceIds = Array.isArray(device?.duplicateDeviceIds)
+            ? device.duplicateDeviceIds
+            : [device?.deviceId];
+        const removeLabel = deviceIds.length > 1
+            ? `¿Eliminar los ${deviceIds.length} registros desconectados de «${device.deviceName || 'Dispositivo'}»?`
+            : `¿Eliminar el dispositivo «${device?.deviceName || 'Dispositivo'}» de tu cuenta?`;
         if (
             playbackDeviceRemovalPending
             || playbackTransferPending
             || !device?.deviceId
             || device.deviceId === playbackDeviceId
             || device.isConnected !== false
-            || !window.confirm(`¿Eliminar el dispositivo «${device.deviceName || 'Dispositivo'}» de tu cuenta?`)
+            || !window.confirm(removeLabel)
         ) return;
         playbackDeviceRemovalPending = true;
         renderPlaybackDevicePicker();
         try {
             const response = await requestPlaybackSocket('playbackDeviceRemoveRequest', {
-                deviceId: device.deviceId
+                deviceIds
             });
             if (!response.success) throw new Error(response.error || 'No se pudo eliminar el dispositivo.');
+            const removedDeviceIds = new Set(deviceIds);
             connectedPlaybackDevices = connectedPlaybackDevices.filter(
-                item => item.deviceId !== device.deviceId
+                item => !removedDeviceIds.has(item.deviceId)
             );
             renderPlaybackDevicePicker();
-            showToast('Dispositivo eliminado.');
+            showToast(deviceIds.length > 1 ? 'Registros duplicados eliminados.' : 'Dispositivo eliminado.');
         } catch (error) {
             showToast(error.message || 'No se pudo eliminar el dispositivo.', true);
         } finally {
@@ -3154,27 +3191,33 @@ export function initMusicPlayer() {
 
     async function activateTransferredPlayback(request = {}, acknowledge = () => {}) {
         const acknowledgeResult = typeof acknowledge === 'function' ? acknowledge : () => {};
+        const transferId = request.transferId || request.playback?.transferId || '';
+        try {
+            const result = await runPlaybackTransferOnce(
+                transferId,
+                () => performTransferredPlayback(request)
+            );
+            acknowledgeResult(result);
+        } catch (error) {
+            console.error('No se pudo completar la transferencia de reproducción.', error);
+            acknowledgeResult({
+                success: false,
+                error: error.message || 'No se pudo iniciar la reproducción en esta PC.'
+            });
+        }
+    }
+
+    async function performTransferredPlayback(request = {}) {
         const playback = request.playback;
         if (!playback?.songId) {
-            acknowledgeResult({ success: false, error: 'La transferencia no contiene una canción válida.' });
-            return;
+            return { success: false, error: 'La transferencia no contiene una canción válida.' };
         }
         const requestedSongId = String(request.requestedSongId || playback.songId);
         const pendingRequestedSongId = getPendingPlaybackTakeoverSongId();
         if (pendingRequestedSongId && pendingRequestedSongId !== requestedSongId) {
-            acknowledgeResult({ success: false, error: 'La transferencia fue reemplazada por una selección más reciente.' });
-            return;
+            return { success: false, error: 'La transferencia fue reemplazada por una selección más reciente.' };
         }
         const transferId = request.transferId || playback.transferId || null;
-        if (
-            isActivatingPlaybackTransfer
-            && transferId === activePlaybackTransferId
-            && activePlaybackTransferUserId === String(getStoredUser()?._id || '')
-            && requestedSongId === String(getCurrentTrack()?._id || getCurrentTrack()?.id || '')
-        ) {
-            acknowledgeResult({ success: true });
-            return;
-        }
         const endLoading = beginPlaybackRequestLoading();
         if (transferId) {
             activePlaybackTransferId = transferId;
@@ -3275,7 +3318,7 @@ export function initMusicPlayer() {
             clearPendingPlaybackTakeover(requestedSongId);
             broadcastPlaybackState(true);
             void updateUserStatus(true);
-            acknowledgeResult({ success: true });
+            return { success: true };
         } catch (error) {
             if (!audio.paused) audio.pause();
             isActivatingPlaybackTransfer = false;
@@ -3286,7 +3329,7 @@ export function initMusicPlayer() {
             if (transferId && socket.connected) socket.emit('playbackTransferRepairFailed', { transferId });
             sharedDevicePlayback = { ...playback, isPlaying: false };
             renderSharedPlaybackStatus();
-            acknowledgeResult({ success: false, error: error.message || 'No se pudo iniciar la reproducción en esta PC.' });
+            return { success: false, error: error.message || 'No se pudo iniciar la reproducción en esta PC.' };
         } finally {
             endLoading();
             isActivatingPlaybackTransfer = false;

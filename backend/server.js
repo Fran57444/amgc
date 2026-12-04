@@ -23,6 +23,7 @@ import { Server as SocketIOServer } from 'socket.io';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { isCurrentAccountQueuePlayRequest } from '../src/playbackQueue.js';
+import { normalizePlaybackDeviceList } from '../src/playbackState.js';
 import {
   createHash,
   createCipheriv,
@@ -5281,21 +5282,7 @@ if (isMainModule) {
           isConnected: true
         });
       }
-      const sortedDevices = [...devices.values()].sort((first, second) => (
-        Number(second.isConnected) - Number(first.isConnected)
-        || Date.parse(second.lastSeenAt || '') - Date.parse(first.lastSeenAt || '')
-      ));
-      const connectedMobileNames = new Set(sortedDevices
-        .filter(device => device.isConnected && device.deviceType === 'mobile' && device.deviceName)
-        .map(device => device.deviceName.toLocaleLowerCase()));
-      const seenDisconnectedMobileNames = new Set();
-      return sortedDevices.filter(device => {
-        if (device.deviceType !== 'mobile' || device.isConnected || !device.deviceName) return true;
-        const name = device.deviceName.toLocaleLowerCase();
-        if (connectedMobileNames.has(name) || seenDisconnectedMobileNames.has(name)) return false;
-        seenDisconnectedMobileNames.add(name);
-        return true;
-      });
+      return normalizePlaybackDeviceList([...devices.values()]);
     };
     const emitPlaybackDevicesChanged = async () => {
       try {
@@ -5332,31 +5319,45 @@ if (isMainModule) {
         .sort({ lastSeenAt: -1 })
         .lean();
     };
-    socket.on('playbackDeviceRemoveRequest', async ({ deviceId } = {}, acknowledge = () => {}) => {
-      const normalizedDeviceId = typeof deviceId === 'string' ? deviceId.trim() : '';
-      if (!normalizedDeviceId || normalizedDeviceId.length > 128) {
+    socket.on('playbackDeviceRemoveRequest', async ({ deviceId, deviceIds } = {}, acknowledge = () => {}) => {
+      const requestedDeviceIds = Array.isArray(deviceIds) ? deviceIds : [deviceId];
+      if (
+        !requestedDeviceIds.length
+        || requestedDeviceIds.length > 1000
+        || requestedDeviceIds.some(id => typeof id !== 'string')
+      ) {
+        acknowledge({ success: false, error: 'El dispositivo indicado no es válido.' });
+        return;
+      }
+      const normalizedDeviceIds = [...new Set(requestedDeviceIds
+        .map(id => id.trim())
+        .filter(Boolean))];
+      if (
+        !normalizedDeviceIds.length
+        || normalizedDeviceIds.some(id => id.length > 128)
+      ) {
         acknowledge({ success: false, error: 'El dispositivo indicado no es válido.' });
         return;
       }
       const isConnected = [...io.sockets.sockets.values()].some(activeSocket => (
         activeSocket.data.userId === authenticatedUserId
-        && activeSocket.data.playbackDeviceId === normalizedDeviceId
+        && normalizedDeviceIds.includes(activeSocket.data.playbackDeviceId)
       ));
       if (isConnected) {
-        acknowledge({ success: false, error: 'Desconecta ese dispositivo antes de eliminarlo.' });
+        acknowledge({ success: false, error: 'Desconecta los dispositivos antes de eliminarlos.' });
         return;
       }
       try {
-        const result = await PlaybackDevice.deleteOne({
+        const result = await PlaybackDevice.deleteMany({
           userId: authenticatedUserId,
-          deviceId: normalizedDeviceId
+          deviceId: { $in: normalizedDeviceIds }
         });
         if (!result.deletedCount) {
           acknowledge({ success: false, error: 'El dispositivo ya no está registrado.' });
           return;
         }
         await emitPlaybackDevicesChanged();
-        acknowledge({ success: true });
+        acknowledge({ success: true, deletedCount: result.deletedCount });
       } catch (error) {
         console.error('No se pudo eliminar el dispositivo de reproducción.', error);
         acknowledge({ success: false, error: 'No se pudo eliminar el dispositivo.' });

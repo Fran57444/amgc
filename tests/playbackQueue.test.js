@@ -5,7 +5,11 @@ import {
   isCurrentAccountQueuePlayRequest,
   selectUpcomingQueueItem
 } from '../src/playbackQueue.js';
-import { shouldRetryPendingPlaybackTakeover } from '../src/playbackState.js';
+import {
+  createPlaybackTransferSingleFlight,
+  normalizePlaybackDeviceList,
+  shouldRetryPendingPlaybackTakeover
+} from '../src/playbackState.js';
 
 test('selectUpcomingQueueItem stages the selected track without mutating its queue', () => {
   const queue = ['first', 'selected', 'later'];
@@ -74,4 +78,76 @@ test('pending playback takeovers can resume when no competing owner is active', 
     playback: { deviceId: 'desktop', transferPending: true },
     deviceId: 'desktop'
   }), false);
+});
+
+test('duplicate transfer commands share one activation and its result', async () => {
+  const runTransfer = createPlaybackTransferSingleFlight();
+  let activationCount = 0;
+  let completeActivation;
+  const activate = () => {
+    activationCount += 1;
+    return new Promise(resolve => {
+      completeActivation = resolve;
+    });
+  };
+
+  const first = runTransfer('transfer-1', activate);
+  const duplicate = runTransfer('transfer-1', activate);
+  await Promise.resolve();
+
+  assert.equal(activationCount, 1);
+  completeActivation({ success: true });
+  assert.deepEqual(await Promise.all([first, duplicate]), [
+    { success: true },
+    { success: true }
+  ]);
+  assert.deepEqual(await runTransfer('transfer-1', activate), { success: true });
+  assert.equal(activationCount, 1);
+});
+
+test('a failed transfer activation does not block a later retry', async () => {
+  const runTransfer = createPlaybackTransferSingleFlight();
+  let activationCount = 0;
+
+  await assert.rejects(runTransfer('transfer-2', () => {
+    activationCount += 1;
+    throw new Error('temporary failure');
+  }), /temporary failure/);
+
+  assert.deepEqual(await runTransfer('transfer-2', () => {
+    activationCount += 1;
+    return { success: true };
+  }), { success: true });
+  assert.equal(activationCount, 2);
+});
+
+test('device list hides repeated disconnected names but keeps connected destinations distinct', () => {
+  const devices = normalizePlaybackDeviceList([
+    { deviceId: 'old-desktop-a', deviceName: 'Office PC', deviceType: 'desktop', isConnected: false },
+    { deviceId: 'old-desktop-b', deviceName: '  office   pc ', deviceType: 'desktop', isConnected: false },
+    { deviceId: 'desktop-new-a', deviceName: 'Office PC', deviceType: 'desktop', isConnected: true },
+    { deviceId: 'desktop-new-b', deviceName: 'Office PC', deviceType: 'desktop', isConnected: true },
+    { deviceId: 'phone', deviceName: 'Office PC', deviceType: 'mobile', isConnected: false },
+    { deviceId: 'old-phone-a', deviceName: 'Pixel 8', deviceType: 'mobile', isConnected: false },
+    { deviceId: 'old-phone-b', deviceName: 'pixel 8', deviceType: 'mobile', isConnected: false }
+  ]);
+
+  assert.equal(devices.length, 4);
+  assert.deepEqual(devices.slice(0, 2).map(device => device.deviceId), [
+    'desktop-new-a',
+    'desktop-new-b'
+  ]);
+  assert.notEqual(devices[0].deviceName, devices[1].deviceName);
+  assert.equal(devices.find(device => device.deviceId === 'phone').deviceId, 'phone');
+  const pixelGroup = devices.find(device => device.deviceId === 'old-phone-a');
+  assert.deepEqual(pixelGroup.duplicateDeviceIds, ['old-phone-a', 'old-phone-b']);
+  assert.equal(pixelGroup.duplicateCount, 2);
+});
+
+test('device list supplies stable labels for records without a name', () => {
+  const [device] = normalizePlaybackDeviceList([
+    { deviceId: 'legacy-device-123456', deviceType: 'desktop', isConnected: false }
+  ]);
+
+  assert.equal(device.deviceName, 'Dispositivo · 123456');
 });

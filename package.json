@@ -36,12 +36,14 @@
     "asarUnpack": [
       "backend/**",
       "src/playbackQueue.js",
+      "src/playbackState.js",
       "node_modules/**"
     ],
     "files": [
       "electron/**",
       "backend/**",
       "src/playbackQueue.js",
+      "src/playbackState.js",
       "dist/**",
       "package.json"
     ],
