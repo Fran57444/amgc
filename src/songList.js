@@ -26,6 +26,7 @@ export function createSongListRenderer({
         const isBusy = item.dataset.coverLoading === 'true'
             || item.classList.contains('is-loading')
             || item.classList.contains('is-syncing');
+        item.setAttribute('aria-busy', String(isBusy));
         let spinner = cover.querySelector('.song-loading-spinner');
         if (isBusy && !spinner) {
             spinner = document.createElement('span');
@@ -115,10 +116,10 @@ export function createSongListRenderer({
                 item.dataset.songId = String(track._id || track.id || '');
                 const isLoading = String(getLoadingTrackId() || '') === item.dataset.songId;
                 if (isLoading) item.classList.add('is-loading');
-                item.setAttribute('aria-busy', String(isLoading));
                 const coverSource = getSongCover(track);
                 const isCoverLoading = Boolean(coverSource);
                 item.dataset.coverLoading = String(isCoverLoading);
+                item.setAttribute('aria-busy', String(isLoading || isCoverLoading));
                 const offlineBadge = isOfflineReady(track)
                     ? '<span class="offline-ready-badge" role="img" aria-label="Audio disponible sin conexión" title="Audio guardado en este dispositivo">✓</span>'
                     : '';

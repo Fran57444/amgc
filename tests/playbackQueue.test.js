@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyAccountQueueAdvance,
   createPlaybackNavigationQueue,
   getQueueAdvanceCount,
   getQueueIndicesWithWrap,
@@ -51,25 +52,26 @@ test('takeover consumes only the selected account-queue item and earlier items',
 test('playback navigation starts the newest request immediately and invalidates older work', async () => {
   const navigationQueue = createPlaybackNavigationQueue();
   const order = [];
-  let releaseFirst;
-  const first = navigationQueue.enqueue(async ({ isCurrent }) => {
+  let firstSignal;
+  const first = navigationQueue.enqueue(({ isCurrent, signal }) => new Promise(resolve => {
+    firstSignal = signal;
     order.push('first-start');
-    await new Promise(resolve => {
-      releaseFirst = resolve;
-    });
-    if (!isCurrent()) return false;
-    order.push('first-end');
-    return true;
-  });
-  const second = navigationQueue.enqueue(({ isCurrent }) => {
+    signal.addEventListener('abort', () => {
+      order.push('first-cancelled');
+      resolve(false);
+    }, { once: true });
+    if (!isCurrent()) resolve(false);
+  }));
+  const second = navigationQueue.enqueue(({ isCurrent, signal }) => {
     order.push('second');
+    assert.equal(signal.aborted, false);
     return isCurrent();
   });
 
-  assert.deepEqual(order, ['first-start', 'second']);
-  releaseFirst();
+  assert.deepEqual(order, ['first-start', 'first-cancelled', 'second']);
+  assert.equal(firstSignal.aborted, true);
   assert.deepEqual(await Promise.all([first, second]), [false, true]);
-  assert.deepEqual(order, ['first-start', 'second']);
+  assert.deepEqual(order, ['first-start', 'first-cancelled', 'second']);
 });
 
 test('a failed navigation is reported and does not block later requests', async () => {
@@ -144,6 +146,29 @@ test('getQueueAdvanceCount identifies only prefix consumption', () => {
   assert.equal(getQueueAdvanceCount(['a', 'b'], ['a', 'b']), 0);
   assert.equal(getQueueAdvanceCount(['a', 'b'], ['a', 'c']), null);
   assert.equal(getQueueAdvanceCount(['a'], ['a', 'b']), null);
+});
+
+test('account queue advances apply compact deltas only at the next revision', () => {
+  assert.deepEqual(applyAccountQueueAdvance({
+    revision: 8,
+    currentRevision: 7,
+    count: 1,
+    sourceCount: 2,
+    songIds: ['custom-a', 'custom-b'],
+    sourceSongIds: ['source-a', 'source-b', 'source-c']
+  }), {
+    revision: 8,
+    songIds: ['custom-b'],
+    sourceSongIds: ['source-c']
+  });
+  assert.equal(applyAccountQueueAdvance({
+    revision: 9,
+    currentRevision: 7,
+    count: 0,
+    sourceCount: 1,
+    songIds: ['custom-a'],
+    sourceSongIds: ['source-a']
+  }), null);
 });
 
 test('pending playback takeovers do not replace another connected device owner', () => {

@@ -62,20 +62,30 @@ export function preserveShuffleTrackIds(previousTrackIds, availableTrackIds, cur
 
 export function createPlaybackNavigationQueue(onError = () => {}) {
   let latestRequestId = 0;
+  let latestRequestController = null;
 
   return {
     enqueue(operation) {
+      latestRequestController?.abort();
       const requestId = ++latestRequestId;
+      const requestController = new AbortController();
+      latestRequestController = requestController;
       const isCurrent = () => requestId === latestRequestId;
       let result;
       try {
-        result = operation({ requestId, isCurrent });
+        result = operation({
+          requestId,
+          isCurrent,
+          signal: requestController.signal
+        });
       } catch (error) {
         result = Promise.reject(error);
       }
       return Promise.resolve(result).catch(error => {
         if (isCurrent()) onError(error);
         return false;
+      }).finally(() => {
+        if (latestRequestController === requestController) latestRequestController = null;
       });
     }
   };
@@ -106,4 +116,34 @@ export function getQueueAdvanceCount(previousIds, nextIds) {
   ))
     ? advanceCount
     : null;
+}
+
+export function applyAccountQueueAdvance({
+  revision,
+  currentRevision,
+  count = 0,
+  sourceCount = 0,
+  songIds,
+  sourceSongIds
+} = {}) {
+  if (
+    !Number.isSafeInteger(revision)
+    || !Number.isSafeInteger(currentRevision)
+    || revision !== currentRevision + 1
+    || !Number.isSafeInteger(count)
+    || count < 0
+    || !Number.isSafeInteger(sourceCount)
+    || sourceCount < 0
+    || count + sourceCount < 1
+    || !Array.isArray(songIds)
+    || count > songIds.length
+    || !Array.isArray(sourceSongIds)
+    || sourceCount > sourceSongIds.length
+  ) return null;
+
+  return {
+    revision,
+    songIds: songIds.slice(count),
+    sourceSongIds: sourceSongIds.slice(sourceCount)
+  };
 }

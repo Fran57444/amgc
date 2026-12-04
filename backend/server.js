@@ -5677,7 +5677,7 @@ if (isMainModule) {
                 : 'GENERAL'
             };
             accountQueueByUser.set(authenticatedUserId, latestQueue);
-            io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', latestQueue);
+            socket.emit('accountQueueSnapshot', latestQueue);
             acknowledge({ success: true, stale: true, revision: latestQueue.revision });
             return;
           }
@@ -5710,7 +5710,7 @@ if (isMainModule) {
         }
         const queue = await getAccountQueueSnapshot(authenticatedUserId);
         if (queue.revision !== revision) {
-          io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', queue);
+          socket.emit('accountQueueSnapshot', queue);
           return { success: true, stale: true, revision: queue.revision };
         }
         if (
@@ -5767,13 +5767,17 @@ if (isMainModule) {
                   : 'GENERAL'
               };
               accountQueueByUser.set(authenticatedUserId, latestQueue);
-              io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', latestQueue);
+              socket.emit('accountQueueSnapshot', latestQueue);
               return { success: true, stale: true, revision: latestQueue.revision };
             }
             return { success: false, error: 'No se pudo sincronizar la cola de la cuenta.' };
           }
           accountQueueByUser.set(authenticatedUserId, nextQueue);
-          io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', nextQueue);
+          socket.to(`user:${authenticatedUserId}`).emit('accountQueueAdvanced', {
+            revision: nextQueue.revision,
+            count,
+            sourceCount
+          });
           return { success: true, revision: nextQueue.revision };
         } catch (error) {
           console.error('No se pudo avanzar la cola de la cuenta.', error);
@@ -5890,7 +5894,7 @@ if (isMainModule) {
       }
       const previousQueue = await getFreshAccountQueueSnapshot();
       if (!Number.isInteger(revision) || revision !== previousQueue.revision) {
-        io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', previousQueue);
+        socket.emit('accountQueueSnapshot', previousQueue);
         return { success: false, stale: true, revision: previousQueue.revision, error: 'La cola cambió. Vuelve a sincronizarla.' };
       }
       const normalizedSongIds = validated.songIds;
@@ -5914,7 +5918,7 @@ if (isMainModule) {
         .lean();
       if (!persistedQueue) {
         const latestQueue = await getFreshAccountQueueSnapshot();
-        io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', latestQueue);
+        socket.emit('accountQueueSnapshot', latestQueue);
         return { success: false, stale: true, revision: latestQueue.revision, error: 'La cola cambió. Vuelve a sincronizarla.' };
       }
       const queue = {
@@ -5961,7 +5965,7 @@ if (isMainModule) {
         }
         const queue = await getFreshAccountQueueSnapshot();
         if (!Number.isInteger(revision) || revision !== queue.revision) {
-          io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', queue);
+          socket.emit('accountQueueSnapshot', queue);
           return { success: false, stale: true, revision: queue.revision, error: 'La cola cambió. Vuelve a sincronizarla.' };
         }
         if (ownerSocket.id === socket.id) return persistAccountQueueUpdate(revision, validated.songIds);
