@@ -6913,6 +6913,7 @@ export function initMusicPlayer() {
     let activeQueueTracks = [];
     let unplayedIndices = [];
     let playbackHistory = [];
+    let pendingPlaybackNavigationSnapshot = null;
     
     let isLyricsMode = false;
     let isAllSongsMode = false;
@@ -6985,6 +6986,68 @@ export function initMusicPlayer() {
         unplayedIndices = trackIds
             .map(trackId => indexByTrackId.get(String(trackId)))
             .filter(Number.isInteger);
+    }
+
+    function capturePlaybackNavigationSnapshot() {
+        return {
+            trackId: getTrackStorageId(getCurrentTrack()),
+            source: currentTrackSource,
+            anchorTrackId: generalQueueAnchorTrackId,
+            history: playbackHistory.map(({ index, source }) => ({
+                trackId: getTrackStorageId(playlist[index]),
+                source
+            })).filter(entry => entry.trackId),
+            customQueueTrackIds: customQueue.map(getTrackStorageId).filter(Boolean),
+            shuffleTrackIds: getTrackIdsForIndices(unplayedIndices),
+            currentTime: Number(audio.currentTime) || 0,
+            wasPlaying: !audio.paused && !audio.ended,
+            loadToken: audioSourceLoadToken
+        };
+    }
+
+    function beginPlaybackNavigation() {
+        if (
+            pendingPlaybackNavigationSnapshot
+            && pendingPlaybackNavigationSnapshot.loadToken !== audioSourceLoadToken
+        ) {
+            pendingPlaybackNavigationSnapshot = null;
+        }
+        if (!pendingPlaybackNavigationSnapshot) {
+            pendingPlaybackNavigationSnapshot = capturePlaybackNavigationSnapshot();
+        }
+        return pendingPlaybackNavigationSnapshot;
+    }
+
+    async function restorePlaybackNavigation(snapshot) {
+        if (pendingPlaybackNavigationSnapshot !== snapshot) return false;
+        pendingPlaybackNavigationSnapshot = null;
+        const trackIndex = playlist.findIndex(track => (
+            getTrackStorageId(track) === snapshot.trackId
+        ));
+        if (trackIndex < 0) return false;
+        currentTrackIndex = trackIndex;
+        currentTrackId = playlist[trackIndex]._id || null;
+        currentTrackSource = snapshot.source;
+        generalQueueAnchorTrackId = snapshot.anchorTrackId;
+        playbackHistory = snapshot.history
+            .map(({ trackId, source }) => ({
+                index: playlist.findIndex(track => getTrackStorageId(track) === trackId),
+                source
+            }))
+            .filter(entry => entry.index >= 0);
+        customQueue = snapshot.customQueueTrackIds
+            .map(trackId => playlist.find(track => getTrackStorageId(track) === trackId))
+            .filter(Boolean);
+        setUnplayedIndicesFromTrackIds(snapshot.shuffleTrackIds);
+        await loadAndPlayTrack(
+            trackIndex,
+            snapshot.source,
+            snapshot.wasPlaying,
+            snapshot.currentTime,
+            true
+        );
+        renderQueue();
+        return false;
     }
 
     function consumeUnplayedTrackIds(trackIds) {
@@ -13760,10 +13823,12 @@ export function initMusicPlayer() {
     }
 
     function playNextTrack() {
-        return playbackNavigationQueue.enqueue(playNextTrackImmediately);
+        return playbackNavigationQueue.enqueue(({ isCurrent }) => (
+            playNextTrackImmediately(isCurrent)
+        ));
     }
 
-    async function playNextTrackImmediately() {
+    async function playNextTrackImmediately(isCurrent = () => true) {
         if (getRemotePlaybackSession()) {
             return Boolean(await requestRemotePlaybackControl('next'));
         }
@@ -13793,7 +13858,7 @@ export function initMusicPlayer() {
                         getTrackStorageId(track) === getTrackStorageId(queuedTrack)
                     ));
                     if (selectedPosition >= 0) customQueue.splice(0, selectedPosition + 1);
-                });
+                }, isCurrent);
             }
         }
 
@@ -13807,14 +13872,14 @@ export function initMusicPlayer() {
                 );
                 return playNextCandidate(nextRandom, 'shuffle', () => {
                     consumeUnplayedTrackIds(consumedTrackIds);
-                });
+                }, isCurrent);
             }
             showToast('No hay canciones disponibles para reproducir en la cola.', true);
             return false;
         } else {
             const nextIndex = getSequentialQueueIndices().find(index => hasPlayableSource(playlist[index]));
             if (nextIndex !== undefined) {
-                return playNextCandidate(nextIndex, 'regular');
+                return playNextCandidate(nextIndex, 'regular', () => {}, isCurrent);
             } else {
                 const firstQueueIndex = activeQueueTracks
                     .map(track => playlist.findIndex(item => getTrackStorageId(item) === getTrackStorageId(track)))
@@ -13823,7 +13888,7 @@ export function initMusicPlayer() {
                         ? playlist.findIndex(hasPlayableSource)
                         : -1);
                 if (firstQueueIndex !== -1) {
-                    return playNextCandidate(firstQueueIndex, 'regular');
+                    return playNextCandidate(firstQueueIndex, 'regular', () => {}, isCurrent);
                 } else {
                     showToast('No hay canciones disponibles para reproducir en la cola.', true);
                     return false;
@@ -13832,46 +13897,43 @@ export function initMusicPlayer() {
         }
     }
 
-    async function playNextCandidate(index, source, consumeQueue = () => {}) {
+    async function playNextCandidate(index, source, consumeQueue = () => {}, isCurrent = () => true) {
         const previousIndex = currentTrackIndex;
         const previousSource = currentTrackSource;
-        const previousAnchor = generalQueueAnchorTrackId;
-        const previousHistory = [...playbackHistory];
-        const previousShuffleTrackIds = getTrackIdsForIndices(unplayedIndices);
-        const previousTime = Number(audio.currentTime) || 0;
-        const wasPlaying = !audio.paused && !audio.ended;
+        const navigationSnapshot = beginPlaybackNavigation();
         const previousLoadToken = audioSourceLoadToken;
-        const started = await loadAndPlayTrack(index, source);
-        const requestIsCurrent = audioSourceLoadToken === previousLoadToken + 1;
-        if (!started || !requestIsCurrent) {
-            if (requestIsCurrent) {
-                currentTrackIndex = previousIndex;
-                currentTrackSource = previousSource;
-                currentTrackId = playlist[previousIndex]?._id || null;
-                generalQueueAnchorTrackId = previousAnchor;
-                playbackHistory = previousHistory;
-                setUnplayedIndicesFromTrackIds(previousShuffleTrackIds);
-                if (playlist[previousIndex]) {
-                    await loadAndPlayTrack(previousIndex, previousSource, wasPlaying, previousTime, true);
-                }
-                renderQueue();
-            }
-            return false;
-        }
         if (playlist[previousIndex]) {
             playbackHistory.push({ index: previousIndex, source: previousSource });
         }
         consumeQueue();
+        const playbackPromise = loadAndPlayTrack(index, source);
+        navigationSnapshot.loadToken = audioSourceLoadToken;
+        const started = await playbackPromise;
+        if (!isCurrent()) return false;
+        const requestIsCurrent = audioSourceLoadToken === previousLoadToken + 1;
+        if (!requestIsCurrent) {
+            if (audioSourceLoadToken === previousLoadToken) {
+                return restorePlaybackNavigation(navigationSnapshot);
+            }
+            pendingPlaybackNavigationSnapshot = null;
+            return false;
+        }
+        if (!started) {
+            return restorePlaybackNavigation(navigationSnapshot);
+        }
+        pendingPlaybackNavigationSnapshot = null;
         renderQueue();
         preloadNextTrack();
         return true;
     }
 
     function playPreviousTrack() {
-        return playbackNavigationQueue.enqueue(playPreviousTrackImmediately);
+        return playbackNavigationQueue.enqueue(({ isCurrent }) => (
+            playPreviousTrackImmediately(isCurrent)
+        ));
     }
 
-    async function playPreviousTrackImmediately() {
+    async function playPreviousTrackImmediately(isCurrent = () => true) {
         if (getRemotePlaybackSession()) {
             return Boolean(await requestRemotePlaybackControl('previous'));
         }
@@ -13885,31 +13947,12 @@ export function initMusicPlayer() {
             const currentPosition = activeQueueTracks.findIndex(track => playlist.indexOf(track) === currentTrackIndex);
             const fallbackTrack = activeQueueTracks[currentPosition - 1] || activeQueueTracks[activeQueueTracks.length - 1];
             if (!fallbackTrack) return false;
-            return playNextCandidate(playlist.indexOf(fallbackTrack), 'regular');
+            return playNextCandidate(playlist.indexOf(fallbackTrack), 'regular', () => {}, isCurrent);
         }
+        const navigationSnapshot = beginPlaybackNavigation();
         const currentIndex = currentTrackIndex;
         const currentSource = currentTrackSource;
         const trackIdToRequeue = getTrackStorageId(playlist[currentIndex]);
-        const previousQueue = [...customQueue];
-        const previousShuffleTrackIds = getTrackIdsForIndices(unplayedIndices);
-        const previousHistory = [...playbackHistory];
-        const previousTime = Number(audio.currentTime) || 0;
-        const wasPlaying = !audio.paused && !audio.ended;
-        const loadToken = audioSourceLoadToken;
-        const loaded = await loadAndPlayTrack(previous.index, previous.source);
-        if (!loaded || audioSourceLoadToken !== loadToken + 1) {
-            if (audioSourceLoadToken === loadToken + 1) {
-                customQueue = previousQueue;
-                setUnplayedIndicesFromTrackIds(previousShuffleTrackIds);
-                playbackHistory = previousHistory;
-                currentTrackIndex = currentIndex;
-                currentTrackSource = currentSource;
-                currentTrackId = playlist[currentIndex]?._id || null;
-                await loadAndPlayTrack(currentIndex, currentSource, wasPlaying, previousTime, true);
-                renderQueue();
-            }
-            return false;
-        }
         playbackHistory.pop();
         const trackToRequeue = playlist.find(track => (
             getTrackStorageId(track) === trackIdToRequeue
@@ -13917,10 +13960,26 @@ export function initMusicPlayer() {
         if (trackToRequeue) {
             if (currentSource === 'custom') customQueue.unshift(trackToRequeue);
             else if (isShuffle) {
-                const refreshedCurrentIndex = playlist.indexOf(trackToRequeue);
-                if (refreshedCurrentIndex >= 0) unplayedIndices.unshift(refreshedCurrentIndex);
+                const currentTrackIndexInPlaylist = playlist.indexOf(trackToRequeue);
+                if (currentTrackIndexInPlaylist >= 0) unplayedIndices.unshift(currentTrackIndexInPlaylist);
             }
         }
+        const loadToken = audioSourceLoadToken;
+        const playbackPromise = loadAndPlayTrack(previous.index, previous.source);
+        navigationSnapshot.loadToken = audioSourceLoadToken;
+        const loaded = await playbackPromise;
+        if (!isCurrent()) return false;
+        if (audioSourceLoadToken !== loadToken + 1) {
+            if (audioSourceLoadToken === loadToken) {
+                return restorePlaybackNavigation(navigationSnapshot);
+            }
+            pendingPlaybackNavigationSnapshot = null;
+            return false;
+        }
+        if (!loaded) {
+            return restorePlaybackNavigation(navigationSnapshot);
+        }
+        pendingPlaybackNavigationSnapshot = null;
         renderQueue();
         preloadNextTrack();
         return true;

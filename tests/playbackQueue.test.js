@@ -48,26 +48,28 @@ test('takeover consumes only the selected account-queue item and earlier items',
   assert.equal(selectUpcomingQueueItemById(queue, 'selected', -1), null);
 });
 
-test('playback navigation serializes rapid next and previous requests', async () => {
+test('playback navigation starts the newest request immediately and invalidates older work', async () => {
   const navigationQueue = createPlaybackNavigationQueue();
   const order = [];
   let releaseFirst;
-  const first = navigationQueue.enqueue(async () => {
+  const first = navigationQueue.enqueue(async ({ isCurrent }) => {
     order.push('first-start');
     await new Promise(resolve => {
       releaseFirst = resolve;
     });
+    if (!isCurrent()) return false;
     order.push('first-end');
+    return true;
   });
-  const second = navigationQueue.enqueue(() => {
+  const second = navigationQueue.enqueue(({ isCurrent }) => {
     order.push('second');
+    return isCurrent();
   });
 
-  await Promise.resolve();
-  assert.deepEqual(order, ['first-start']);
+  assert.deepEqual(order, ['first-start', 'second']);
   releaseFirst();
-  await Promise.all([first, second]);
-  assert.deepEqual(order, ['first-start', 'first-end', 'second']);
+  assert.deepEqual(await Promise.all([first, second]), [false, true]);
+  assert.deepEqual(order, ['first-start', 'second']);
 });
 
 test('a failed navigation is reported and does not block later requests', async () => {

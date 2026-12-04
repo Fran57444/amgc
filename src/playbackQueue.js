@@ -61,17 +61,22 @@ export function preserveShuffleTrackIds(previousTrackIds, availableTrackIds, cur
 }
 
 export function createPlaybackNavigationQueue(onError = () => {}) {
-  let pendingOperations = Promise.resolve();
+  let latestRequestId = 0;
 
   return {
     enqueue(operation) {
-      const result = pendingOperations.then(operation, operation);
-      const completed = result.catch(error => {
-        onError(error);
+      const requestId = ++latestRequestId;
+      const isCurrent = () => requestId === latestRequestId;
+      let result;
+      try {
+        result = operation({ requestId, isCurrent });
+      } catch (error) {
+        result = Promise.reject(error);
+      }
+      return Promise.resolve(result).catch(error => {
+        if (isCurrent()) onError(error);
         return false;
       });
-      pendingOperations = completed.then(() => undefined);
-      return completed;
     }
   };
 }
