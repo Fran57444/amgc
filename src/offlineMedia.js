@@ -8,6 +8,44 @@ import {
 
 const OFFLINE_RESOURCE_TIMEOUT_MS = 60000;
 
+function getDriveFileId(resource, baseUrl = 'https://amgc.invalid') {
+    try {
+        const url = new URL(resource, baseUrl);
+        const isDriveHost = /(^|\.)drive\.google\.com$/i.test(url.hostname)
+            || /(^|\.)drive\.usercontent\.google\.com$/i.test(url.hostname);
+        if (isDriveHost) {
+            const fileId = url.searchParams.get('id')
+                || url.pathname.match(/\/d\/([\w-]+)/)?.[1];
+            if (fileId && /^[\w-]{25,}$/.test(fileId)) return fileId;
+        }
+        return url.pathname.match(/^\/(?:api\/)?media\/([\w-]{25,})$/)?.[1] || null;
+    } catch {
+        return null;
+    }
+}
+
+export function getOfflineMediaSourceIdentity(resource, baseUrl = 'https://amgc.invalid') {
+    const driveFileId = getDriveFileId(resource, baseUrl);
+    return driveFileId
+        ? `drive:${driveFileId}`
+        : new URL(resource, baseUrl).href;
+}
+
+export function groupOfflineResourcesBySource(resources, resolveUrl) {
+    const groups = new Map();
+    for (const [key, url] of resources) {
+        const resolvedUrl = resolveUrl(url);
+        const identity = getOfflineMediaSourceIdentity(resolvedUrl);
+        let group = groups.get(identity);
+        if (!group) {
+            group = { identity, items: [] };
+            groups.set(identity, group);
+        }
+        group.items.push({ key, url, resolvedUrl });
+    }
+    return groups;
+}
+
 export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getActiveObjectUrl }) {
     const objectUrls = new Map();
     const retiredObjectUrls = new Set();
@@ -35,22 +73,6 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
             return new URL(`${resolvedUrl.pathname}${resolvedUrl.search}${resolvedUrl.hash}`, apiOrigin).href;
         }
         return resolvedUrl.href;
-    }
-
-    function getDriveFileId(resource) {
-        try {
-            const url = new URL(resource, window.location.href);
-            const isDriveHost = /(^|\.)drive\.google\.com$/i.test(url.hostname)
-                || /(^|\.)drive\.usercontent\.google\.com$/i.test(url.hostname);
-            if (isDriveHost) {
-                const fileId = url.searchParams.get('id')
-                    || url.pathname.match(/\/d\/([\w-]+)/)?.[1];
-                if (fileId && /^[\w-]{25,}$/.test(fileId)) return fileId;
-            }
-            return url.pathname.match(/^\/(?:api\/)?media\/([\w-]{25,})$/)?.[1] || null;
-        } catch {
-            return null;
-        }
     }
 
     function sameMediaSource(left, right) {
@@ -281,41 +303,84 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
                     updateStatus('La música, las carátulas y los datos disponibles ya están guardados.');
                     continue;
                 }
+                const missingResourceGroups = [...groupOfflineResourcesBySource(
+                    missingResources,
+                    getOfflineResourceUrl
+                ).values()];
+                const cachedSourceKeyByIdentity = new Map();
+                for (const [key, sourceUrl] of cachedResources) {
+                    if (!sourceUrl) continue;
+                    const identity = getOfflineMediaSourceIdentity(sourceUrl);
+                    if (!cachedSourceKeyByIdentity.has(identity)) {
+                        cachedSourceKeyByIdentity.set(identity, key);
+                    }
+                }
                 updateStatus(`Descargando ${cacheTotal} recursos para uso offline…`, {
                     completed: 0,
                     total: cacheTotal
                 });
                 let nextResourceIndex = 0;
-                const workerCount = Math.min(4, missingResources.length);
+                const workerCount = Math.min(4, missingResourceGroups.length);
                 const downloadWorker = async () => {
                     while (
                         getState().enabled
                         && getState().online
                         && !storageFull
-                        && nextResourceIndex < missingResources.length
+                        && nextResourceIndex < missingResourceGroups.length
                     ) {
-                        const [key, url] = missingResources[nextResourceIndex];
+                        const group = missingResourceGroups[nextResourceIndex];
                         nextResourceIndex += 1;
                         try {
-                            if (await cacheRemoteResource(key, url, true)) downloadedResourceCount += 1;
+                            let cachedSource = null;
+                            const cachedSourceKey = cachedSourceKeyByIdentity.get(group.identity);
+                            if (cachedSourceKey) {
+                                cachedSource = await getOfflineMedia(cachedSourceKey);
+                            }
+                            if (!cachedSource?.blob || cachedSource.blob.size <= 0) {
+                                const primaryResource = group.items[0];
+                                await cacheRemoteResource(primaryResource.key, primaryResource.url, true);
+                                cachedSource = await getOfflineMedia(primaryResource.key);
+                            }
+                            if (!cachedSource?.blob || cachedSource.blob.size <= 0) {
+                                throw new Error('No se pudo reutilizar el recurso multimedia descargado.');
+                            }
+                            for (const item of group.items) {
+                                const existing = await getOfflineMedia(item.key);
+                                if (existing?.blob?.size > 0 && existing.sourceUrl === item.resolvedUrl) {
+                                    if (/^song:.+:audio$/.test(item.key)) {
+                                        await markOfflineMediaForOfflineMode(item.key);
+                                    }
+                                    continue;
+                                }
+                                await saveOfflineMedia(
+                                    item.key,
+                                    cachedSource.blob,
+                                    cachedSource.contentType || cachedSource.blob.type,
+                                    item.resolvedUrl,
+                                    /^song:.+:audio$/.test(item.key)
+                                );
+                            }
+                            downloadedResourceCount += group.items.length;
                         } catch (error) {
-                            let savedAfterError = false;
-                            try {
-                                savedAfterError = await isOfflineResourceCached(key, url);
-                            } catch (verificationError) {
-                                console.error(`No se pudo verificar la caché offline de ${key}.`, verificationError);
+                            for (const item of group.items) {
+                                let savedAfterError = false;
+                                try {
+                                    savedAfterError = await isOfflineResourceCached(item.key, item.url);
+                                } catch (verificationError) {
+                                    console.error(`No se pudo verificar la caché offline de ${item.key}.`, verificationError);
+                                }
+                                if (savedAfterError) {
+                                    downloadedResourceCount += 1;
+                                    console.warn(`El recurso ${item.key} se guardó, pero falló una operación posterior.`, error);
+                                } else {
+                                    failureCount += 1;
+                                    if (!firstFailure) firstFailure = error.message;
+                                    console.warn(`No se pudo guardar ${item.key} para uso offline.`, error);
+                                }
                             }
-                            if (savedAfterError) {
-                                downloadedResourceCount += 1;
-                                console.warn(`El recurso ${key} se guardó, pero falló una operación posterior.`, error);
-                            } else {
-                                failureCount += 1;
-                                if (!firstFailure) firstFailure = error.message;
-                                console.warn(`No se pudo guardar ${key} para uso offline.`, error);
-                                if (error.name === 'QuotaExceededError') storageFull = true;
-                            }
+                            if (error.name === 'QuotaExceededError') storageFull = true;
                         } finally {
-                            cacheCompleted += 1;
+                            cacheCompleted += group.items.length;
                             const failureDetails = firstFailure
                                 ? `: ${firstFailure.slice(0, 180)}`
                                 : '';

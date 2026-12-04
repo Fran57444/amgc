@@ -1025,6 +1025,7 @@ export function initMusicPlayer() {
     let spotifyTotal = 0;
     let spotifyHasMore = false;
     let spotifyLikedTracksLoaded = false;
+    let spotifyLikedTracksLoading = false;
     let spotifyPlaylists = [];
     let spotifyPlaylistsLoaded = false;
     const spotifyPlaylistSyncs = new Set();
@@ -1032,6 +1033,11 @@ export function initMusicPlayer() {
     let spotifyApiAccessTokenExpiresAt = 0;
     let spotifyApiAccessTokenUserId = '';
     let spotifyApiAccessTokenRequest = null;
+    let spotifyStatusCheckedAt = 0;
+    let spotifyStatusRequest = null;
+    let spotifyStatusRequestUserId = '';
+    let spotifyStatusUserId = '';
+    const SPOTIFY_STATUS_CACHE_MS = 30_000;
 
     const btnPlayAllSongs = document.getElementById("btn-play-all-songs");
     const btnPlayPlaylist = document.getElementById("btn-play-playlist");
@@ -8417,7 +8423,6 @@ export function initMusicPlayer() {
         if (isProfileMode && !playbackNavigationSideEffectsPending) renderProfile();
     });
     renderProfile();
-    fetchMusicData();
 
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     getBoomAudioBuffer(audioCtx).catch(error => {
@@ -10235,10 +10240,16 @@ export function initMusicPlayer() {
 
     async function loadSpotifyLikedTracks(refresh = false, append = false) {
         if (!spotifyIsConnected || !spotifyLikesStatus) return;
+        if (offlineOnly || !navigator.onLine) {
+            spotifyLikesStatus.textContent = 'Conéctate y valida la sesión para consultar Spotify.';
+            return;
+        }
+        if (spotifyLikedTracksLoading) return;
         if (!spotifyRequiredScopesGranted) {
             spotifyLikesStatus.textContent = 'Actualiza los permisos de Spotify para habilitar todas sus funciones.';
             return;
         }
+        spotifyLikedTracksLoading = true;
         const offset = append ? spotifyNextOffset : 0;
         if (append && spotifyLoadMoreButton) spotifyLoadMoreButton.disabled = true;
         else if (spotifyRefreshButton) spotifyRefreshButton.disabled = true;
@@ -10247,6 +10258,7 @@ export function initMusicPlayer() {
             : 'Cargando canciones guardadas de Spotify...';
         try {
             const page = await fetchSpotifyLikedTracksPage(offset, getSpotifyApiAccessToken);
+            if (offlineOnly || !navigator.onLine) return;
             const statusResponse = await apiFetch(`${API_URL}/spotify/track-status`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -10288,6 +10300,7 @@ export function initMusicPlayer() {
             spotifyLikesStatus.textContent = error.message || 'No se pudieron cargar tus Me gusta.';
             showToast(spotifyLikesStatus.textContent, true);
         } finally {
+            spotifyLikedTracksLoading = false;
             if (append && spotifyLoadMoreButton) spotifyLoadMoreButton.disabled = false;
             else if (spotifyRefreshButton) spotifyRefreshButton.disabled = false;
         }
@@ -10773,83 +10786,111 @@ export function initMusicPlayer() {
     }
 
     async function loadSpotifyStatus(loadTracks = false) {
-        if (!getStoredUser()?._id || !accessToken || !navigator.onLine) return;
+        const userId = String(getStoredUser()?._id || '');
+        if (!userId || !accessToken || offlineOnly || !navigator.onLine) return;
+        if (spotifyStatusUserId !== userId) {
+            spotifyStatusUserId = userId;
+            spotifyStatusCheckedAt = 0;
+        }
+        if (spotifyStatusRequest && spotifyStatusRequestUserId === userId) return spotifyStatusRequest;
+        if (!loadTracks && Date.now() - spotifyStatusCheckedAt < SPOTIFY_STATUS_CACHE_MS) return;
+        const statusRequest = (async () => {
+            try {
+                const response = await apiFetch(`${API_URL}/spotify/status`);
+                if (String(getStoredUser()?._id || '') !== userId || offlineOnly) return;
+                const result = await response.json().catch(() => null);
+                if (!response.ok) throw new Error(result?.error || 'No se pudo consultar Spotify.');
+                if (!result || typeof result !== 'object') {
+                    throw new Error('El servidor devolvió un estado de Spotify no válido.');
+                }
+                spotifyStatusCheckedAt = Date.now();
+                if (Number(result.sharedPlaylistsCount) > 0) {
+                    void loadPlaylists().catch(error => {
+                        console.warn('No se pudieron cargar las playlists vinculadas a la cuenta de Spotify.', error);
+                    });
+                }
+                const connectionChanged = spotifyIsConnected !== result.connected;
+                const requiredScopesChanged = spotifyRequiredScopesGranted !== (result.requiredScopesGranted === true);
+                const playlistScopesChanged = spotifyPlaylistScopesGranted !== (result.playlistScopesGranted === true);
+                const identityLinkChanged = spotifyIdentityLinked !== (result.identityLinked === true);
+                spotifyIsConnected = result.connected;
+                spotifyRequiredScopesGranted = result.requiredScopesGranted === true;
+                spotifyPlaylistScopesGranted = result.playlistScopesGranted === true;
+                spotifyIdentityLinked = result.identityLinked === true;
+                if (!result.connected) {
+                    spotifyIdentityLinked = false;
+                    spotifyApiAccessToken = '';
+                    spotifyApiAccessTokenExpiresAt = 0;
+                    spotifyApiAccessTokenUserId = '';
+                    spotifyApiAccessTokenRequest = null;
+                    spotifyPlaylists = [];
+                    spotifyPlaylistsLoaded = false;
+                    spotifyPlaylistsList?.replaceChildren();
+                }
+                if (spotifyConnectButton) {
+                    spotifyConnectButton.hidden = result.connected
+                        && spotifyRequiredScopesGranted
+                        && spotifyIdentityLinked;
+                    spotifyConnectButton.disabled = !result.configured;
+                    spotifyConnectButton.textContent = result.connected
+                        ? 'Actualizar permisos de Spotify'
+                        : 'Conectar Spotify';
+                    if (!result.configured) spotifyConnectButton.title = 'Configura Spotify en el servidor.';
+                }
+                if (spotifyRefreshButton) spotifyRefreshButton.hidden = !result.connected || !spotifyRequiredScopesGranted;
+                if (spotifyDisconnectButton) spotifyDisconnectButton.hidden = !result.connected;
+                if (spotifyLoadMoreButton) spotifyLoadMoreButton.hidden = !result.connected || !spotifyRequiredScopesGranted || !spotifyHasMore;
+                if (spotifyLikesSearch) spotifyLikesSearch.hidden = !result.connected;
+                if (spotifyLikesStatus) {
+                    spotifyLikesStatus.textContent = result.connected
+                        ? `Conectado${result.displayName ? ` como ${result.displayName}` : ''}.${!spotifyRequiredScopesGranted
+                            ? ' Actualiza los permisos para habilitar todas las funciones de Spotify.'
+                            : !spotifyIdentityLinked
+                                ? ' Actualiza la conexión para vincular Spotify con tu usuario de AMGC.'
+                                : ''}`
+                        : result.configured
+                            ? 'Conecta Spotify para cargar tus canciones guardadas.'
+                            : 'Spotify requiere configuración del servidor.';
+                }
+                updateSpotifyPlaylistImportForm();
+                if (
+                    result.connected
+                    && result.playlistScopesGranted
+                    && (connectionChanged || requiredScopesChanged || playlistScopesChanged || identityLinkChanged)
+                    && isPlaylistViewMode
+                    && activePlaylistId
+                ) {
+                    openPlaylistView(activePlaylistId);
+                }
+                if (result.connected && spotifyRequiredScopesGranted && (
+                    loadTracks
+                    || (connectionChanged && !spotifyLikedTracksLoaded)
+                    || (spotifyLikesSection?.open && !spotifyLikedTracksLoaded)
+                )) {
+                    await loadSpotifyLikedTracks();
+                }
+            } catch (error) {
+                console.error('No se pudo consultar el estado de Spotify.', error);
+                if (spotifyLikesStatus) spotifyLikesStatus.textContent = error.message || 'No se pudo consultar Spotify.';
+            }
+        })();
+        spotifyStatusRequest = statusRequest;
+        spotifyStatusRequestUserId = userId;
         try {
-            const response = await apiFetch(`${API_URL}/spotify/status`);
-            const result = await response.json().catch(() => null);
-            if (!response.ok) throw new Error(result?.error || 'No se pudo consultar Spotify.');
-            if (Number(result.sharedPlaylistsCount) > 0) {
-                void loadPlaylists().catch(error => {
-                    console.warn('No se pudieron cargar las playlists vinculadas a la cuenta de Spotify.', error);
-                });
+            await statusRequest;
+        } finally {
+            if (spotifyStatusRequest === statusRequest) {
+                spotifyStatusRequest = null;
+                spotifyStatusRequestUserId = '';
             }
-            const connectionChanged = spotifyIsConnected !== result.connected;
-            const requiredScopesChanged = spotifyRequiredScopesGranted !== (result.requiredScopesGranted === true);
-            const playlistScopesChanged = spotifyPlaylistScopesGranted !== (result.playlistScopesGranted === true);
-            const identityLinkChanged = spotifyIdentityLinked !== (result.identityLinked === true);
-            spotifyIsConnected = result.connected;
-            spotifyRequiredScopesGranted = result.requiredScopesGranted === true;
-            spotifyPlaylistScopesGranted = result.playlistScopesGranted === true;
-            spotifyIdentityLinked = result.identityLinked === true;
-            if (!result.connected) {
-                spotifyIdentityLinked = false;
-                spotifyApiAccessToken = '';
-                spotifyApiAccessTokenExpiresAt = 0;
-                spotifyApiAccessTokenUserId = '';
-                spotifyApiAccessTokenRequest = null;
-                spotifyPlaylists = [];
-                spotifyPlaylistsLoaded = false;
-                spotifyPlaylistsList?.replaceChildren();
-            }
-            if (spotifyConnectButton) {
-                spotifyConnectButton.hidden = result.connected
-                    && spotifyRequiredScopesGranted
-                    && spotifyIdentityLinked;
-                spotifyConnectButton.disabled = !result.configured;
-                spotifyConnectButton.textContent = result.connected
-                    ? 'Actualizar permisos de Spotify'
-                    : 'Conectar Spotify';
-                if (!result.configured) spotifyConnectButton.title = 'Configura Spotify en el servidor.';
-            }
-            if (spotifyRefreshButton) spotifyRefreshButton.hidden = !result.connected || !spotifyRequiredScopesGranted;
-            if (spotifyDisconnectButton) spotifyDisconnectButton.hidden = !result.connected;
-            if (spotifyLoadMoreButton) spotifyLoadMoreButton.hidden = !result.connected || !spotifyRequiredScopesGranted || !spotifyHasMore;
-            if (spotifyLikesSearch) spotifyLikesSearch.hidden = !result.connected;
-            if (spotifyLikesStatus) {
-                spotifyLikesStatus.textContent = result.connected
-                    ? `Conectado${result.displayName ? ` como ${result.displayName}` : ''}.${!spotifyRequiredScopesGranted
-                        ? ' Actualiza los permisos para habilitar todas las funciones de Spotify.'
-                        : !spotifyIdentityLinked
-                            ? ' Actualiza la conexión para vincular Spotify con tu usuario de AMGC.'
-                            : ''}`
-                    : result.configured
-                        ? 'Conecta Spotify para cargar tus canciones guardadas.'
-                        : 'Spotify requiere configuración del servidor.';
-            }
-            updateSpotifyPlaylistImportForm();
-            if (
-                result.connected
-                && result.playlistScopesGranted
-                && (connectionChanged || requiredScopesChanged || playlistScopesChanged || identityLinkChanged)
-                && isPlaylistViewMode
-                && activePlaylistId
-            ) {
-                openPlaylistView(activePlaylistId);
-            }
-            if (result.connected && spotifyRequiredScopesGranted && (
-                loadTracks
-                || (connectionChanged && !spotifyLikedTracksLoaded)
-                || (spotifyLikesSection?.open && !spotifyLikedTracksLoaded)
-            )) {
-                await loadSpotifyLikedTracks();
-            }
-        } catch (error) {
-            console.error('No se pudo consultar el estado de Spotify.', error);
-            if (spotifyLikesStatus) spotifyLikesStatus.textContent = error.message || 'No se pudo consultar Spotify.';
         }
     }
 
     async function startSpotifyAuthorization(button) {
+        if (offlineOnly || !navigator.onLine) {
+            showToast('Conéctate y valida la sesión para conectar Spotify.', true);
+            return;
+        }
         button.disabled = true;
         try {
             const response = await apiFetch(`${API_URL}/spotify/connect`, { method: 'POST' });
@@ -10869,6 +10910,10 @@ export function initMusicPlayer() {
     spotifyRefreshButton?.addEventListener('click', () => loadSpotifyLikedTracks(true));
     spotifyLoadMoreButton?.addEventListener('click', () => loadSpotifyLikedTracks(false, true));
     spotifyDisconnectButton?.addEventListener('click', async () => {
+        if (offlineOnly || !navigator.onLine) {
+            if (spotifyLikesStatus) spotifyLikesStatus.textContent = 'Conéctate y valida la sesión para desconectar Spotify.';
+            return;
+        }
         spotifyDisconnectButton.disabled = true;
         try {
             const response = await apiFetch(`${API_URL}/spotify/disconnect`, { method: 'POST' });
@@ -10882,6 +10927,8 @@ export function initMusicPlayer() {
             spotifyApiAccessTokenExpiresAt = 0;
             spotifyApiAccessTokenUserId = '';
             spotifyApiAccessTokenRequest = null;
+            spotifyStatusCheckedAt = 0;
+            spotifyStatusUserId = '';
             spotifyLikedTracks = [];
             spotifySelectedTrackIds.clear();
             spotifyNextOffset = 0;
@@ -10923,6 +10970,12 @@ export function initMusicPlayer() {
     spotifyImportButton?.addEventListener('click', async () => {
         const trackIds = [...spotifySelectedTrackIds];
         if (!trackIds.length) return;
+        if (offlineOnly || !navigator.onLine) {
+            const message = 'Conéctate y valida la sesión para importar canciones de Spotify.';
+            if (spotifyLikesStatus) spotifyLikesStatus.textContent = message;
+            showToast(message, true);
+            return;
+        }
         const tracks = spotifyLikedTracks
             .filter(track => spotifySelectedTrackIds.has(track.id))
             .map(({ id, name, artist, coverUrl, duration }) => ({ id, name, artist, coverUrl, duration }));
