@@ -5,18 +5,25 @@ import {
   createPlaybackNavigationQueue,
   getQueueAdvanceCount,
   getQueueIndicesWithWrap,
+  getQueueScrollTop,
+  getAccountQueueSnapshotFingerprint,
   hasLocalAccountQueueChanges,
   isCurrentAccountQueuePlayRequest,
   preserveShuffleTrackIds,
   remapPlaybackHistory,
   removeQueuedTrackIds,
   selectUpcomingQueueItem,
-  selectUpcomingQueueItemById
+  selectUpcomingQueueItemById,
+  shouldApplyAccountQueueSnapshot
 } from '../src/playbackQueue.js';
 import {
   createPlaybackTransferSingleFlight,
+  getPlaybackTransferResumeState,
+  isPlaybackTransferLockExpired,
+  isPendingPlaybackTakeoverConfirmed,
   isNewPlaybackTransfer,
   isStaleDeferredPlaybackOwnerUpdate,
+  normalizePendingPlaybackTakeover,
   normalizePlaybackDeviceList,
   shouldRetryPendingPlaybackTakeover
 } from '../src/playbackState.js';
@@ -36,6 +43,12 @@ test('selectUpcomingQueueItem rejects invalid indexes', () => {
   assert.equal(selectUpcomingQueueItem(['track'], -1), null);
   assert.equal(selectUpcomingQueueItem(['track'], 1), null);
   assert.equal(selectUpcomingQueueItem([], 0), null);
+});
+
+test('manual queue clicks reset scroll while other updates preserve it', () => {
+  assert.equal(getQueueScrollTop({ manualClick: true, previousScrollTop: 640 }), 0);
+  assert.equal(getQueueScrollTop({ manualClick: false, previousScrollTop: 640 }), 640);
+  assert.equal(getQueueScrollTop({ manualClick: false, previousScrollTop: -20 }), 0);
 });
 
 test('takeover consumes only the selected account-queue item and earlier items', () => {
@@ -96,6 +109,70 @@ test('stale account snapshots do not replace a locally changed queue', () => {
   assert.equal(hasLocalAccountQueueChanges([], [], false), false);
   assert.equal(hasLocalAccountQueueChanges(['same'], ['same'], true), false);
   assert.equal(hasLocalAccountQueueChanges(['new'], ['old'], true), true);
+});
+
+test('account queue snapshots reject stale revisions and conflicting equal revisions', () => {
+  const current = {
+    currentRevision: 7,
+    currentSongIds: ['a', 'b'],
+    currentSourceSongIds: ['c'],
+    currentQueueName: 'GENERAL',
+    hasCachedSnapshot: true
+  };
+
+  assert.equal(shouldApplyAccountQueueSnapshot({
+    ...current,
+    revision: 6,
+    songIds: ['older'],
+    sourceSongIds: [],
+    queueName: 'GENERAL'
+  }), false);
+  assert.equal(shouldApplyAccountQueueSnapshot({
+    ...current,
+    revision: 7,
+    songIds: ['a', 'b'],
+    sourceSongIds: ['c'],
+    queueName: 'GENERAL'
+  }), true);
+  assert.equal(shouldApplyAccountQueueSnapshot({
+    ...current,
+    revision: 7,
+    songIds: ['stale'],
+    sourceSongIds: ['c'],
+    queueName: 'GENERAL'
+  }), false);
+  assert.equal(shouldApplyAccountQueueSnapshot({
+    ...current,
+    revision: 8,
+    songIds: ['new'],
+    sourceSongIds: [],
+    queueName: 'GENERAL'
+  }), true);
+  assert.equal(shouldApplyAccountQueueSnapshot({
+    ...current,
+    hasCachedSnapshot: false,
+    revision: 7,
+    songIds: ['a'],
+    sourceSongIds: [],
+    queueName: 'GENERAL'
+  }), true);
+});
+
+test('account queue snapshot fingerprint captures order and source identity', () => {
+  const snapshot = {
+    songIds: ['a', 'b'],
+    sourceSongIds: ['c'],
+    queueName: 'GENERAL'
+  };
+  assert.equal(getAccountQueueSnapshotFingerprint(snapshot), getAccountQueueSnapshotFingerprint(snapshot));
+  assert.notEqual(getAccountQueueSnapshotFingerprint(snapshot), getAccountQueueSnapshotFingerprint({
+    ...snapshot,
+    songIds: ['b', 'a']
+  }));
+  assert.notEqual(getAccountQueueSnapshotFingerprint(snapshot), getAccountQueueSnapshotFingerprint({
+    ...snapshot,
+    sourceSongIds: ['different']
+  }));
 });
 
 test('account queue wraps to the beginning only after its current source reaches the end', () => {
@@ -181,33 +258,85 @@ test('account queue advances apply compact deltas only at the next revision', ()
   }), null);
 });
 
-test('pending playback takeovers do not replace another connected device owner', () => {
-  const playback = { deviceId: 'phone', isPlaying: true };
-  const devices = [{ deviceId: 'phone', isConnected: true }];
+test('pending playback takeover intent survives server transfer-pending state', () => {
+  const intent = { requestId: 'request-1', songId: 'song-1' };
 
-  assert.equal(shouldRetryPendingPlaybackTakeover({ playback, devices, deviceId: 'desktop' }), false);
+  assert.equal(shouldRetryPendingPlaybackTakeover({ intent }), true);
   assert.equal(shouldRetryPendingPlaybackTakeover({
-    playback: { ...playback, isPlaying: false },
-    devices,
-    deviceId: 'desktop'
+    intent: null,
+    playback: { deviceId: 'phone', transferPending: true }
   }), false);
 });
 
-test('pending playback takeovers can resume when no competing owner is active', () => {
-  assert.equal(shouldRetryPendingPlaybackTakeover({ playback: null, deviceId: 'desktop' }), true);
-  assert.equal(shouldRetryPendingPlaybackTakeover({
-    playback: { deviceId: 'desktop', isPlaying: true },
-    deviceId: 'desktop'
+test('pending playback takeover normalizes legacy IDs and validates persisted requests', () => {
+  assert.deepEqual(normalizePendingPlaybackTakeover('song-1'), {
+    requestId: '',
+    songId: 'song-1',
+    resumeAfterTransfer: true,
+    createdAt: 0
+  });
+  assert.deepEqual(normalizePendingPlaybackTakeover({
+    requestId: 'request-1',
+    songId: ' song-1 ',
+    resumeAfterTransfer: false,
+    createdAt: 123
+  }), {
+    requestId: 'request-1',
+    songId: 'song-1',
+    resumeAfterTransfer: false,
+    createdAt: 123
+  });
+  assert.equal(normalizePendingPlaybackTakeover({ songId: '' }), null);
+});
+
+test('only the matching server confirmation completes a pending takeover', () => {
+  const intent = {
+    requestId: 'request-1',
+    songId: 'song-1',
+    resumeAfterTransfer: true
+  };
+  const playback = {
+    transferRequestId: 'request-1',
+    deviceId: 'desktop',
+    songId: 'song-1',
+    isPlaying: true,
+    transferPending: false
+  };
+
+  assert.equal(isPendingPlaybackTakeoverConfirmed(intent, playback, 'desktop'), true);
+  assert.equal(isPendingPlaybackTakeoverConfirmed(intent, {
+    ...playback,
+    transferRequestId: 'older-request'
+  }, 'desktop'), false);
+  assert.equal(isPendingPlaybackTakeoverConfirmed(intent, {
+    ...playback,
+    transferPending: true
+  }, 'desktop'), false);
+});
+
+test('authoritative transfer preserves the requesting device playback state', () => {
+  assert.equal(getPlaybackTransferResumeState({
+    authoritative: true,
+    requestedResumeAfterTransfer: true,
+    sourceIsPlaying: false
   }), true);
-  assert.equal(shouldRetryPendingPlaybackTakeover({
-    playback: { deviceId: 'phone', isPlaying: false },
-    devices: [{ deviceId: 'phone', isConnected: false }],
-    deviceId: 'desktop'
-  }), true);
-  assert.equal(shouldRetryPendingPlaybackTakeover({
-    playback: { deviceId: 'desktop', transferPending: true },
-    deviceId: 'desktop'
+  assert.equal(getPlaybackTransferResumeState({
+    authoritative: true,
+    requestedResumeAfterTransfer: false,
+    sourceIsPlaying: true
   }), false);
+  assert.equal(getPlaybackTransferResumeState({
+    authoritative: false,
+    requestedResumeAfterTransfer: true,
+    sourceIsPlaying: false
+  }), false);
+});
+
+test('playback transfer locks expire only after their recovery window', () => {
+  assert.equal(isPlaybackTransferLockExpired(1000, 1000), false);
+  assert.equal(isPlaybackTransferLockExpired(1000, 1000 + 120000), false);
+  assert.equal(isPlaybackTransferLockExpired(1000, 1000 + 150000), true);
+  assert.equal(isPlaybackTransferLockExpired(NaN, 1000), true);
 });
 
 test('duplicate transfer commands share one activation and its result', async () => {

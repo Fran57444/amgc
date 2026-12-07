@@ -22,8 +22,16 @@ import ffmpegPath from 'ffmpeg-static';
 import { Server as SocketIOServer } from 'socket.io';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { isCurrentAccountQueuePlayRequest } from '../src/playbackQueue.js';
-import { normalizePlaybackDeviceList } from '../src/playbackState.js';
+import {
+  getAccountQueueSnapshotFingerprint,
+  isCurrentAccountQueuePlayRequest
+} from '../src/playbackQueue.js';
+import {
+  isPlaybackTransferLockExpired,
+  PLAYBACK_TRANSFER_TIMEOUT_MS,
+  getPlaybackTransferResumeState,
+  normalizePlaybackDeviceList
+} from '../src/playbackState.js';
 import {
   createHash,
   createCipheriv,
@@ -174,6 +182,7 @@ const userSchema = new mongoose.Schema({
     resumeAfterTransfer: Boolean,
     resumeSourceOnTransferFailure: Boolean,
     transferId: String,
+    transferRequestId: String,
     transferTargetDeviceId: String,
     transferPending: Boolean,
     requestedSongId: String,
@@ -1166,11 +1175,38 @@ const playbackStateByUser = new Map();
 const playbackSocketByUser = new Map();
 const playbackTransferTargetByUser = new Map();
 const playbackTransferInProgressByUser = new Map();
+const playbackTransferLockStartedAtByUser = new Map();
 const accountQueueByUser = new Map();
 const accountQueueLoadPromisesByUser = new Map();
 const accountQueueMutationPromisesByUser = new Map();
 const listenTogetherQueueSessions = new Map();
 const listenTogetherQueueSessionByUser = new Map();
+
+function setPlaybackTransferLock(userId, transferId) {
+  playbackTransferInProgressByUser.set(userId, transferId);
+  playbackTransferLockStartedAtByUser.set(userId, Date.now());
+}
+
+function clearPlaybackTransferLock(userId, expectedTransferId = '') {
+  if (
+    expectedTransferId
+    && playbackTransferInProgressByUser.get(userId) !== expectedTransferId
+  ) return false;
+  playbackTransferInProgressByUser.delete(userId);
+  playbackTransferLockStartedAtByUser.delete(userId);
+  return true;
+}
+
+function hasActivePlaybackTransferLock(userId) {
+  const transferId = playbackTransferInProgressByUser.get(userId);
+  if (!transferId) return false;
+  const startedAt = playbackTransferLockStartedAtByUser.get(userId);
+  if (isPlaybackTransferLockExpired(startedAt)) {
+    clearPlaybackTransferLock(userId, transferId);
+    return false;
+  }
+  return true;
+}
 
 function normalizePlaybackDeviceName(deviceName) {
   return typeof deviceName === 'string'
@@ -2344,6 +2380,10 @@ app.post('/api/users/status', async (req, res) => {
           resumeAfterTransfer: false,
           resumeSourceOnTransferFailure: false,
           sourceUpdatedAt: Number.isFinite(incomingUpdatedAt) ? incomingUpdatedAt : Date.now(),
+          transferRequestId: currentPlayback?.transferId
+            && currentPlayback.transferId === lastPlayed.transferId
+            ? currentPlayback.transferRequestId || ''
+            : lastPlayed.transferRequestId || '',
           lastHeardAt,
           color: playbackColor,
           updatedAt: new Date()
@@ -2491,9 +2531,7 @@ app.post('/api/users/status', async (req, res) => {
         ) {
           playbackTransferTargetByUser.delete(userKey);
         }
-        if (playbackTransferInProgressByUser.get(userKey) === completedTransfer.transferId) {
-          playbackTransferInProgressByUser.delete(userKey);
-        }
+        clearPlaybackTransferLock(userKey, completedTransfer.transferId);
         if (transferTargetSocketId) playbackSocketByUser.set(userKey, transferTargetSocketId);
         realtimeIo?.to(`user:${userKey}`).emit('playbackOwnerChanged', {
           userId: userKey,
@@ -5376,6 +5414,49 @@ if (isMainModule) {
         });
       }
     };
+    const repairTransferAfterTargetDisconnect = async transferTarget => {
+      const currentPlayback = playbackStateByUser.get(authenticatedUserId);
+      if (
+        transferTarget?.socketId !== socket.id
+        || !currentPlayback
+        || currentPlayback.transferPending !== true
+        || currentPlayback.transferId !== transferTarget.transferId
+        || currentPlayback.transferTargetDeviceId !== transferTarget.deviceId
+      ) return false;
+      const failedAt = Date.now();
+      const failedPlayback = {
+        ...currentPlayback,
+        isPlaying: currentPlayback.resumeSourceOnTransferFailure === true,
+        resumeAfterTransfer: false,
+        resumeSourceOnTransferFailure: false,
+        transferTargetDeviceId: '',
+        transferPending: false,
+        sourceUpdatedAt: failedAt,
+        updatedAt: new Date(failedAt).toISOString()
+      };
+      const savedPlayback = await User.findOneAndUpdate(
+        {
+          _id: authenticatedUserId,
+          'lastPlayed.transferId': transferTarget.transferId,
+          'lastPlayed.transferPending': true,
+          'lastPlayed.transferTargetDeviceId': transferTarget.deviceId
+        },
+        { $set: { lastPlayed: failedPlayback } },
+        { returnDocument: 'after' }
+      ).select('_id').lean();
+      if (!savedPlayback) return false;
+      const latestPlayback = playbackStateByUser.get(authenticatedUserId);
+      if (
+        latestPlayback?.transferId !== transferTarget.transferId
+        || latestPlayback.transferPending !== true
+      ) return false;
+      publishPlaybackState(failedPlayback);
+      if (playbackTransferTargetByUser.get(authenticatedUserId)?.transferId === transferTarget.transferId) {
+        playbackTransferTargetByUser.delete(authenticatedUserId);
+      }
+      clearPlaybackTransferLock(authenticatedUserId, transferTarget.transferId);
+      return true;
+    };
     const onlinePresencePromise = User.findByIdAndUpdate(
       authenticatedUserId,
       { isOnline: true, lastActive: new Date() },
@@ -5447,16 +5528,6 @@ if (isMainModule) {
           playbackStateByUser.set(authenticatedUserId, playback);
         }
         if (playback?.songId) {
-          if (
-            playback.transferPending === true
-            && typeof playback.transferId === 'string'
-            && typeof playback.transferTargetDeviceId === 'string'
-          ) {
-            playbackTransferTargetByUser.set(authenticatedUserId, {
-              deviceId: playback.transferTargetDeviceId,
-              transferId: playback.transferId
-            });
-          }
           const knownDevice = playbackDevices.find(device => device.deviceId === playback.deviceId);
           if (
             !['mobile', 'desktop'].includes(playback.deviceType)
@@ -5482,9 +5553,15 @@ if (isMainModule) {
             playback.transferPending === true
             && playback.transferTargetDeviceId === socket.data.playbackDeviceId
           ) {
+            playbackTransferTargetByUser.set(authenticatedUserId, {
+              deviceId: playback.transferTargetDeviceId,
+              transferId: playback.transferId,
+              socketId: socket.id
+            });
             socket.emit('playbackTransferCommand', {
               playback,
               transferId: playback.transferId,
+              transferRequestId: playback.transferRequestId || '',
               resumeAfterTransfer: playback.resumeAfterTransfer === true,
               requestedSongId: playback.requestedSongId || ''
             });
@@ -5588,7 +5665,7 @@ if (isMainModule) {
 
     socket.on('accountQueueSnapshot', (payload = {}, acknowledge = () => {}) => {
       const mutation = runAccountQueueMutation(authenticatedUserId, async () => {
-      const { revision, songIds, sourceSongIds, queueName } = payload;
+      const { revision, songIds, sourceSongIds, queueName, baseFingerprint } = payload;
       const playback = playbackStateByUser.get(authenticatedUserId);
       if (
         playback?.transferPending === true
@@ -5612,9 +5689,23 @@ if (isMainModule) {
         acknowledge({ success: false, error: 'La cola compartida contiene canciones no válidas.' });
         return;
       }
+      if (
+        baseFingerprint !== undefined
+        && baseFingerprint !== ''
+        && (typeof baseFingerprint !== 'string' || !/^[a-f\d]{16}$/i.test(baseFingerprint))
+      ) {
+        acknowledge({ success: false, error: 'La revisión base de la cola no es válida.' });
+        return;
+      }
       try {
         const previousQueue = await getAccountQueueSnapshot(authenticatedUserId);
-        if (!Number.isInteger(revision) || revision !== previousQueue.revision) {
+        const baseFingerprintMatches = !baseFingerprint
+          || baseFingerprint === getAccountQueueSnapshotFingerprint(previousQueue);
+        if (
+          !Number.isInteger(revision)
+          || revision !== previousQueue.revision
+          || !baseFingerprintMatches
+        ) {
           socket.emit('accountQueueSnapshot', previousQueue);
           acknowledge({ success: true, stale: true, revision: previousQueue.revision });
           return;
@@ -6171,9 +6262,7 @@ if (isMainModule) {
             if (transferTarget?.transferId === transferId) {
               playbackTransferTargetByUser.delete(authenticatedUserId);
             }
-            if (playbackTransferInProgressByUser.get(authenticatedUserId) === transferId) {
-              playbackTransferInProgressByUser.delete(authenticatedUserId);
-            }
+            clearPlaybackTransferLock(authenticatedUserId, transferId);
           }
         }
         acknowledgeResult({ success: true });
@@ -6191,6 +6280,9 @@ if (isMainModule) {
       const requestedSongId = payload && typeof payload === 'object' && !Array.isArray(payload)
         ? String(payload.requestedSongId || '')
         : '';
+      const requestId = payload && typeof payload === 'object' && !Array.isArray(payload)
+        ? String(payload.requestId || '').trim()
+        : '';
       const authoritative = payload?.authoritative === true;
       if (typeof targetDeviceId !== 'string' || !targetDeviceId.trim() || targetDeviceId.length > 128) {
         acknowledgeResult({ success: false, error: 'No se pudo identificar el dispositivo de destino.' });
@@ -6198,6 +6290,10 @@ if (isMainModule) {
       }
       if (requestedSongId && !isValidObjectId(requestedSongId)) {
         acknowledgeResult({ success: false, error: 'La canción solicitada para transferir no es válida.' });
+        return;
+      }
+      if (requestId.length > 128) {
+        acknowledgeResult({ success: false, error: 'La petición de transferencia no es válida.' });
         return;
       }
       if (requestedSongId) {
@@ -6222,16 +6318,14 @@ if (isMainModule) {
         emitPlaybackDevicesChanged();
         return;
       }
-      if (playbackTransferInProgressByUser.has(authenticatedUserId)) {
+      if (hasActivePlaybackTransferLock(authenticatedUserId)) {
         acknowledgeResult({ success: false, error: 'Ya hay una transferencia de reproducción en curso.' });
         return;
       }
       let transferLockId = randomBytes(16).toString('hex');
-      playbackTransferInProgressByUser.set(authenticatedUserId, transferLockId);
+      setPlaybackTransferLock(authenticatedUserId, transferLockId);
       const clearTransferLock = () => {
-        if (playbackTransferInProgressByUser.get(authenticatedUserId) === transferLockId) {
-          playbackTransferInProgressByUser.delete(authenticatedUserId);
-        }
+        clearPlaybackTransferLock(authenticatedUserId, transferLockId);
       };
       let transferId = '';
       const clearTransferTarget = () => {
@@ -6276,17 +6370,31 @@ if (isMainModule) {
         acknowledgeResult({ success: false, error: 'No se pudo consultar la sesión de reproducción.' });
         return;
       }
+      if (playbackTransferInProgressByUser.get(authenticatedUserId) !== transferLockId) {
+        acknowledgeResult({ success: false, error: 'La transferencia expiró; vuelve a intentarlo.' });
+        return;
+      }
       if (!playback?.songId || !playback.deviceId) {
         clearTransferLock();
         acknowledgeResult({ success: false, error: 'No hay una canción activa para transferir.' });
         return;
       }
-      if (playback.deviceId === normalizedTargetDeviceId && playback.transferPending !== true) {
+      const shouldResumeAfterTransfer = getPlaybackTransferResumeState({
+        authoritative,
+        requestedResumeAfterTransfer: payload?.resumeAfterTransfer,
+        sourceIsPlaying: playback.isPlaying
+      });
+      if (
+        playback.deviceId === normalizedTargetDeviceId
+        && playback.transferPending !== true
+        && (!requestedSongId || String(playback.songId) === requestedSongId)
+        && playback.isPlaying === shouldResumeAfterTransfer
+        && (!requestId || playback.transferRequestId === requestId)
+      ) {
         clearTransferLock();
-        acknowledgeResult({ success: true, alreadyOwner: true });
+        acknowledgeResult({ success: true, alreadyOwner: true, requestId });
         return;
       }
-      const shouldResumeAfterTransfer = playback.isPlaying === true;
 
       const failTransfer = async errorMessage => {
         const currentPlayback = playbackStateByUser.get(authenticatedUserId);
@@ -6336,7 +6444,7 @@ if (isMainModule) {
           && latestPlayback.transferPending !== true
           && latestPlayback.isPlaying === shouldResumeAfterTransfer;
         acknowledgeResult(transferSucceeded
-          ? { success: true }
+          ? { success: true, requestId }
           : { success: false, error: errorMessage });
       };
       const finishTransfer = async () => {
@@ -6352,6 +6460,7 @@ if (isMainModule) {
             deviceType: targetSocket.data.playbackDeviceType,
             deviceName: normalizePlaybackDeviceName(targetSocket.data.playbackDeviceName),
             isPlaying: shouldResumeAfterTransfer,
+            transferRequestId: requestId,
             resumeAfterTransfer: false,
             resumeSourceOnTransferFailure: false,
             transferTargetDeviceId: '',
@@ -6399,18 +6508,19 @@ if (isMainModule) {
         }
         clearTransferTarget();
         clearTransferLock();
-        acknowledgeResult({ success: true });
+        acknowledgeResult({ success: true, requestId });
       };
       const sendToTarget = () => {
         if (!targetSocket.connected) {
           void failTransfer('El dispositivo de destino se desconectó durante la transferencia.');
           return;
         }
-        targetSocket.timeout(45000).emit(
+        targetSocket.timeout(PLAYBACK_TRANSFER_TIMEOUT_MS).emit(
           'playbackTransferCommand',
           {
             playback: playbackStateByUser.get(authenticatedUserId),
             transferId,
+            transferRequestId: requestId,
             resumeAfterTransfer: shouldResumeAfterTransfer,
             requestedSongId
           },
@@ -6444,7 +6554,7 @@ if (isMainModule) {
           : playback.isPlaying !== false;
         transferId = randomBytes(16).toString('hex');
         transferLockId = transferId;
-        playbackTransferInProgressByUser.set(authenticatedUserId, transferLockId);
+        setPlaybackTransferLock(authenticatedUserId, transferLockId);
         const transferIntent = {
           ...pausedPlayback,
           cover: normalizeSharedPlaybackCover(pausedPlayback.cover),
@@ -6452,6 +6562,7 @@ if (isMainModule) {
           resumeAfterTransfer: shouldResumeAfterTransfer,
           resumeSourceOnTransferFailure,
           transferId,
+          transferRequestId: requestId,
           transferTargetDeviceId: normalizedTargetDeviceId,
           transferPending: true,
           requestedSongId,
@@ -6460,7 +6571,8 @@ if (isMainModule) {
         };
         playbackTransferTargetByUser.set(authenticatedUserId, {
           deviceId: normalizedTargetDeviceId,
-          transferId
+          transferId,
+          socketId: targetSocket.id
         });
         const transferFilter = previousTransferId
           ? {
@@ -6493,6 +6605,10 @@ if (isMainModule) {
           acknowledgeResult({ success: false, error: 'No se pudo guardar la transferencia antes de iniciarla.' });
           return;
         }
+        if (playbackTransferInProgressByUser.get(authenticatedUserId) !== transferId) {
+          acknowledgeResult({ success: false, error: 'La transferencia expiró; vuelve a intentarlo.' });
+          return;
+        }
         playbackStateByUser.set(authenticatedUserId, transferIntent);
         publishPlaybackState(transferIntent);
         sendToTarget();
@@ -6512,6 +6628,10 @@ if (isMainModule) {
         'playbackHandoffRequest',
         { requesterDeviceId: normalizedTargetDeviceId },
         (handoffError, result) => {
+          if (playbackTransferInProgressByUser.get(authenticatedUserId) !== transferLockId) {
+            acknowledgeResult({ success: false, error: 'La transferencia expiró; vuelve a intentarlo.' });
+            return;
+          }
           if (handoffError || !result?.success || result.playback?.isPlaying !== false) {
             clearTransferTarget();
             clearTransferLock();
@@ -7167,9 +7287,7 @@ if (isMainModule) {
           && transferTarget.transferId === playback.transferId
         ) {
           playbackTransferTargetByUser.delete(normalizedId);
-          if (playbackTransferInProgressByUser.get(normalizedId) === playback.transferId) {
-            playbackTransferInProgressByUser.delete(normalizedId);
-          }
+          clearPlaybackTransferLock(normalizedId, playback.transferId);
         }
         io.to(`user:${normalizedId}`).except(socket.id).emit('playbackOwnerChanged', {
           userId: normalizedId,
@@ -7224,6 +7342,17 @@ if (isMainModule) {
       const normalizedId = socket.data.userId;
       if (!normalizedId) return;
       const playback = playbackStateByUser.get(normalizedId);
+      const transferTarget = playbackTransferTargetByUser.get(normalizedId);
+      if (
+        transferTarget?.deviceId === socket.data.playbackDeviceId
+        && transferTarget.socketId === socket.id
+      ) {
+        try {
+          await repairTransferAfterTargetDisconnect(transferTarget);
+        } catch (error) {
+          console.error('No se pudo liberar una transferencia tras desconectar el destino.', error);
+        }
+      }
       const wasOwnerSocket = playbackSocketByUser.get(normalizedId) === socket.id;
       const wasOwnerDevice = Boolean(
         playback?.deviceId

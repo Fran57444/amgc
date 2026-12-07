@@ -1,3 +1,7 @@
+export function getQueueScrollTop({ manualClick = false, previousScrollTop = 0 } = {}) {
+  return manualClick ? 0 : Math.max(0, Number(previousScrollTop) || 0);
+}
+
 export function selectUpcomingQueueItem(queue, index) {
   if (!Array.isArray(queue) || !Number.isInteger(index) || index < 0 || index >= queue.length) {
     return null;
@@ -25,6 +29,69 @@ export function hasLocalAccountQueueChanges(localSongIds, snapshotSongIds, hasCa
   if (!hasCachedSnapshot) return localSongIds.length > 0;
   return localSongIds.length !== snapshotSongIds.length
     || localSongIds.some((songId, index) => String(songId) !== String(snapshotSongIds[index]));
+}
+
+export function getAccountQueueSnapshotFingerprint({
+  songIds = [],
+  sourceSongIds = [],
+  queueName = 'GENERAL'
+} = {}) {
+  const serialized = JSON.stringify([
+    String(queueName || 'GENERAL'),
+    sourceSongIds.map(String),
+    songIds.map(String)
+  ]);
+  let high = 0xcbf29ce4;
+  let low = 0x84222325;
+  for (let index = 0; index < serialized.length; index += 1) {
+    low = (low ^ serialized.charCodeAt(index)) >>> 0;
+    const carry = Math.floor((low * 435) / 0x100000000);
+    high = (Math.imul(high, 435) + Math.imul(low, 256) + carry) >>> 0;
+    low = Math.imul(low, 435) >>> 0;
+  }
+  return `${high.toString(16).padStart(8, '0')}${low.toString(16).padStart(8, '0')}`;
+}
+
+export function shouldApplyAccountQueueSnapshot({
+  revision,
+  currentRevision,
+  songIds,
+  currentSongIds,
+  sourceSongIds,
+  currentSourceSongIds,
+  queueName,
+  currentQueueName,
+  hasCachedSnapshot
+} = {}) {
+  if (
+    !Number.isSafeInteger(revision)
+    || revision < 0
+    || !Number.isSafeInteger(currentRevision)
+    || currentRevision < 0
+    || !Array.isArray(songIds)
+    || !Array.isArray(currentSongIds)
+  ) return false;
+  if (revision < currentRevision) return false;
+  if (!hasCachedSnapshot || revision > currentRevision) return true;
+
+  const incomingSourceIds = Array.isArray(sourceSongIds)
+    ? sourceSongIds
+    : currentSourceSongIds;
+  const existingSourceIds = Array.isArray(currentSourceSongIds)
+    ? currentSourceSongIds
+    : [];
+  const incomingQueueName = typeof queueName === 'string' && queueName.trim()
+    ? queueName.trim()
+    : currentQueueName || 'GENERAL';
+  const existingQueueName = currentQueueName || 'GENERAL';
+  const sameIds = (first, second) => Array.isArray(first)
+    && Array.isArray(second)
+    && first.length === second.length
+    && first.every((id, index) => String(id) === String(second[index]));
+
+  return sameIds(songIds, currentSongIds)
+    && sameIds(incomingSourceIds, existingSourceIds)
+    && incomingQueueName === existingQueueName;
 }
 
 export function getQueueIndicesWithWrap(queueIndices, currentIndex) {

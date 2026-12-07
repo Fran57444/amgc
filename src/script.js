@@ -19,17 +19,24 @@ import {
     createPlaybackNavigationQueue,
     getQueueAdvanceCount,
     getQueueIndicesWithWrap,
+    getQueueScrollTop,
+    getAccountQueueSnapshotFingerprint,
     hasLocalAccountQueueChanges,
     isCurrentAccountQueuePlayRequest,
     preserveShuffleTrackIds,
     removeQueuedTrackIds,
     remapPlaybackHistory,
+    shouldApplyAccountQueueSnapshot,
     selectUpcomingQueueItemById
 } from './playbackQueue.js';
 import {
+    PLAYBACK_TRANSFER_AUDIO_TIMEOUT_MS,
+    PLAYBACK_TRANSFER_CLIENT_TIMEOUT_MS,
     createPlaybackTransferSingleFlight,
+    isPendingPlaybackTakeoverConfirmed,
     isNewPlaybackTransfer,
     isStaleDeferredPlaybackOwnerUpdate,
+    normalizePendingPlaybackTakeover,
     shouldRetryPendingPlaybackTakeover
 } from './playbackState.js';
 import { fetchSpotifyLikedTracksPage } from './spotifyClient.js';
@@ -1083,7 +1090,7 @@ export function initMusicPlayer() {
         if (!btnDesktopUpdate || !state) return;
         desktopUpdateState = state;
         const versionLabel = state.version ? ` v${state.version}` : '';
-        if (!['available', 'downloading', 'downloaded', 'error'].includes(state.status)) {
+        if (!['available', 'downloading', 'downloaded'].includes(state.status)) {
             btnDesktopUpdate.hidden = true;
             desktopUpdateDot?.classList.remove('visible');
             return;
@@ -1091,12 +1098,7 @@ export function initMusicPlayer() {
 
         btnDesktopUpdate.hidden = false;
         desktopUpdateDot?.classList.add('visible');
-        if (state.status === 'error') {
-            btnDesktopUpdate.disabled = false;
-            btnDesktopUpdate.setAttribute('aria-label', 'No se pudo comprobar si hay actualizaciones. Reintentar');
-            btnDesktopUpdate.title = `${state.error || 'No se pudo comprobar si hay actualizaciones.'} Pulsa para reintentar.`;
-            if (desktopUpdateIcon) desktopUpdateIcon.textContent = '↻';
-        } else if (state.status === 'available') {
+        if (state.status === 'available') {
             btnDesktopUpdate.disabled = false;
             btnDesktopUpdate.setAttribute('aria-label', `Descargar actualización${versionLabel}`);
             btnDesktopUpdate.title = state.error
@@ -3179,7 +3181,7 @@ export function initMusicPlayer() {
             const response = await requestPlaybackSocket(
                 'playbackTransferRequest',
                 { targetDeviceId },
-                55000
+                PLAYBACK_TRANSFER_CLIENT_TIMEOUT_MS
             );
             if (!response.success) throw new Error(response.error || 'No se pudo transferir la reproducción.');
             if (response.alreadyOwner) showToast('Ese dispositivo ya tiene el control de reproducción.');
@@ -3260,8 +3262,19 @@ export function initMusicPlayer() {
                 : getTrackIdsForIndices(unplayedIndices)
             : [];
         const requestedSongId = String(request.requestedSongId || playback.songId);
-        const pendingRequestedSongId = getPendingPlaybackTakeoverSongId();
-        if (pendingRequestedSongId && pendingRequestedSongId !== requestedSongId) {
+        const pendingIntent = getPendingPlaybackTakeover();
+        const transferRequestId = String(request.transferRequestId || playback.transferRequestId || '');
+        if (
+            pendingIntent
+            && (
+                pendingIntent.songId !== requestedSongId
+                || (
+                    transferRequestId
+                    && pendingIntent.requestId
+                    && pendingIntent.requestId !== transferRequestId
+                )
+            )
+        ) {
             return { success: false, error: 'La transferencia fue reemplazada por una selección más reciente.' };
         }
         const transferId = request.transferId || playback.transferId || null;
@@ -3363,7 +3376,7 @@ export function initMusicPlayer() {
             if (accountQueuePendingIds) clearPendingAccountQueueIds();
             renderQueue();
             isActivatingPlaybackTransfer = false;
-            clearPendingPlaybackTakeover(requestedSongId);
+            if (pendingIntent) clearPendingPlaybackTakeover(pendingIntent.requestId);
             if (isStaleDeferredPlaybackOwnerUpdate(deferredPlaybackOwnerUpdate, transferId, playbackDeviceId)) {
                 deferredPlaybackOwnerUpdate = null;
             }
@@ -3433,28 +3446,82 @@ export function initMusicPlayer() {
         return `amgc-desktop-pending-playback-${getStoredUser()?._id || 'guest'}`;
     }
 
-    function getPendingPlaybackTakeoverSongId() {
+    function createPlaybackTakeoverRequestId() {
+        return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    }
+
+    function getPendingPlaybackTakeover() {
         try {
-            return localStorage.getItem(getPendingPlaybackTakeoverStorageKey()) || '';
+            const key = getPendingPlaybackTakeoverStorageKey();
+            const storedIntent = localStorage.getItem(key);
+            if (!storedIntent) return null;
+            const parsedIntent = storedIntent.startsWith('{')
+                ? JSON.parse(storedIntent)
+                : storedIntent;
+            const intent = normalizePendingPlaybackTakeover(parsedIntent);
+            if (!intent) {
+                console.error('La intención de reproducción pendiente guardada no es válida.');
+                return null;
+            }
+            if (!intent.requestId) {
+                intent.requestId = createPlaybackTakeoverRequestId();
+                if (!intent.createdAt) intent.createdAt = Date.now();
+                localStorage.setItem(key, JSON.stringify(intent));
+            }
+            return intent;
         } catch (error) {
             console.error('No se pudo leer la intención de reproducción pendiente.', error);
-            return '';
+            return null;
         }
     }
 
+    function getPendingPlaybackTakeoverSongId() {
+        return getPendingPlaybackTakeover()?.songId || '';
+    }
+
     function savePendingPlaybackTakeover(songId) {
+        const intent = normalizePendingPlaybackTakeover({
+            requestId: createPlaybackTakeoverRequestId(),
+            songId,
+            resumeAfterTransfer: true,
+            createdAt: Date.now()
+        });
+        if (!intent) return null;
+        if (pendingPlaybackTakeoverRetryTimer) {
+            clearTimeout(pendingPlaybackTakeoverRetryTimer);
+            pendingPlaybackTakeoverRetryTimer = null;
+        }
+        pendingPlaybackTakeoverRetryDelay = 30000;
+        pendingPlaybackTakeoverNotifiedSongId = '';
         try {
-            localStorage.setItem(getPendingPlaybackTakeoverStorageKey(), String(songId));
+            localStorage.setItem(getPendingPlaybackTakeoverStorageKey(), JSON.stringify(intent));
         } catch (error) {
             console.error('No se pudo guardar la intención de reproducción pendiente.', error);
             showToast('No se pudo guardar la reproducción pendiente localmente.', true);
         }
+        return intent;
     }
 
-    function clearPendingPlaybackTakeover(expectedSongId = '') {
+    function updatePendingPlaybackTakeoverResumeState(resumeAfterTransfer) {
+        const intent = getPendingPlaybackTakeover();
+        const currentSongId = String(getCurrentTrack()?._id || getCurrentTrack()?.id || '');
+        if (!intent || intent.songId !== currentSongId) return;
+        try {
+            localStorage.setItem(
+                getPendingPlaybackTakeoverStorageKey(),
+                JSON.stringify({ ...intent, resumeAfterTransfer })
+            );
+        } catch (error) {
+            console.error('No se pudo actualizar la intención de reproducción pendiente.', error);
+            showToast('No se pudo guardar el estado de reproducción pendiente.', true);
+        }
+    }
+
+    function clearPendingPlaybackTakeover(expectedRequestId = '') {
         try {
             const key = getPendingPlaybackTakeoverStorageKey();
-            if (!expectedSongId || localStorage.getItem(key) === expectedSongId) {
+            const pendingIntent = getPendingPlaybackTakeover();
+            if (!expectedRequestId || pendingIntent?.requestId === expectedRequestId) {
                 localStorage.removeItem(key);
                 if (pendingPlaybackTakeoverRetryTimer) {
                     clearTimeout(pendingPlaybackTakeoverRetryTimer);
@@ -3483,13 +3550,13 @@ export function initMusicPlayer() {
         const remainingSongIds = selectedQueueItem
             ? selectedQueueItem.remainingTracks
             : [...upcomingSongIds];
-        savePendingPlaybackTakeover(songId);
+        const pendingIntent = savePendingPlaybackTakeover(songId);
         sharedDevicePlayback = null;
         if (sharedPlaybackClockTimer) clearInterval(sharedPlaybackClockTimer);
         sharedPlaybackClockTimer = null;
         const started = await loadAndPlayTrack(trackIndex, 'regular', true, 0, true);
         if (!started) {
-            clearPendingPlaybackTakeover(String(songId));
+            if (pendingIntent) clearPendingPlaybackTakeover(pendingIntent.requestId);
             return false;
         }
         const remainingTracks = remainingSongIds.map(queuedSongId => (
@@ -3514,59 +3581,77 @@ export function initMusicPlayer() {
 
     async function resumePendingPlaybackTakeover(snapshotPromise) {
         if (pendingPlaybackTakeoverPromise) return pendingPlaybackTakeoverPromise;
-        const requestedSongId = getPendingPlaybackTakeoverSongId();
-        if (!requestedSongId || !socket.connected) return;
+        const intent = getPendingPlaybackTakeover();
+        if (!intent || !socket.connected) return;
         const currentSongId = String(getCurrentTrack()?._id || getCurrentTrack()?.id || '');
-        if (currentSongId && currentSongId !== requestedSongId) {
-            clearPendingPlaybackTakeover(requestedSongId);
+        if (currentSongId && currentSongId !== intent.songId) {
+            clearPendingPlaybackTakeover(intent.requestId);
             return;
         }
         const endLoading = beginPlaybackRequestLoading();
+        let resumeLatestIntent = false;
         const takeover = (async () => {
             const snapshot = await (snapshotPromise || requestPlaybackDeviceSnapshot());
+            if (getPendingPlaybackTakeover()?.requestId !== intent.requestId) {
+                resumeLatestIntent = true;
+                return;
+            }
             if (!snapshot?.success) {
                 schedulePendingPlaybackTakeoverRetry();
                 return;
             }
-            if (snapshot.playback?.transferPending === true) {
-                clearPendingPlaybackTakeover(requestedSongId);
-                handleOwnPlaybackUpdate({ userId: snapshot.userId, playback: snapshot.playback });
+            if (isPendingPlaybackTakeoverConfirmed(intent, snapshot.playback, playbackDeviceId)) {
+                clearPendingPlaybackTakeover(intent.requestId);
+                return;
+            }
+            if (
+                snapshot.playback?.transferPending === true
+                && snapshot.playback.transferRequestId === intent.requestId
+                && snapshot.playback.transferTargetDeviceId === playbackDeviceId
+            ) {
+                schedulePendingPlaybackTakeoverRetry(60000);
                 return;
             }
             if (!shouldRetryPendingPlaybackTakeover({
-                playback: snapshot.playback,
-                devices: snapshot.devices,
-                deviceId: playbackDeviceId
+                intent
             })) {
-                clearPendingPlaybackTakeover(requestedSongId);
-                if (snapshot.playback?.songId) {
-                    handleOwnPlaybackUpdate({ userId: snapshot.userId, playback: snapshot.playback });
-                }
                 return;
             }
             const response = await requestPlaybackSocket('playbackTransferRequest', {
                 targetDeviceId: playbackDeviceId,
-                requestedSongId,
-                authoritative: true
-            }, 55000);
-            if (response.success) {
-                clearPendingPlaybackTakeover(requestedSongId);
-            } else if (pendingPlaybackTakeoverNotifiedSongId !== requestedSongId) {
-                showToast(response.error || 'La reproducción local sigue activa; no se pudo transferir.', true);
-                pendingPlaybackTakeoverNotifiedSongId = requestedSongId;
+                requestedSongId: intent.songId,
+                requestId: intent.requestId,
+                authoritative: true,
+                resumeAfterTransfer: intent.resumeAfterTransfer
+            }, PLAYBACK_TRANSFER_CLIENT_TIMEOUT_MS);
+            if (getPendingPlaybackTakeover()?.requestId !== intent.requestId) {
+                resumeLatestIntent = true;
+                return;
+            }
+            if (response.success && (!response.requestId || response.requestId === intent.requestId)) {
+                clearPendingPlaybackTakeover(intent.requestId);
+            } else if (pendingPlaybackTakeoverNotifiedSongId !== intent.requestId) {
+                showToast(
+                    response.error || 'El servidor confirmó otra petición; se conservará la reproducción local.',
+                    true
+                );
+                pendingPlaybackTakeoverNotifiedSongId = intent.requestId;
                 schedulePendingPlaybackTakeoverRetry();
             }
         })().finally(() => {
             endLoading();
             pendingPlaybackTakeoverPromise = null;
+            if (resumeLatestIntent && socket.connected) {
+                void resumePendingPlaybackTakeover();
+            }
         });
         pendingPlaybackTakeoverPromise = takeover;
         return takeover;
     }
 
-    function schedulePendingPlaybackTakeoverRetry() {
-        if (pendingPlaybackTakeoverRetryTimer || !socket.connected || !getPendingPlaybackTakeoverSongId()) return;
-        const delay = pendingPlaybackTakeoverRetryDelay;
+    function schedulePendingPlaybackTakeoverRetry(minimumDelayMs = 0) {
+        if (pendingPlaybackTakeoverRetryTimer || !socket.connected || !getPendingPlaybackTakeover()) return;
+        const delay = Math.max(pendingPlaybackTakeoverRetryDelay, minimumDelayMs);
         pendingPlaybackTakeoverRetryDelay = Math.min(pendingPlaybackTakeoverRetryDelay * 2, 180000);
         pendingPlaybackTakeoverRetryTimer = window.setTimeout(() => {
             pendingPlaybackTakeoverRetryTimer = null;
@@ -3581,7 +3666,7 @@ export function initMusicPlayer() {
             const timeout = window.setTimeout(() => {
                 cleanup();
                 reject(new Error('La canción no terminó de cargar en esta PC.'));
-            }, 12000);
+            }, PLAYBACK_TRANSFER_AUDIO_TIMEOUT_MS);
             const cleanup = () => {
                 window.clearTimeout(timeout);
                 audio.removeEventListener('loadedmetadata', onLoaded);
@@ -5199,7 +5284,27 @@ export function initMusicPlayer() {
             sourceSongIds,
             queueName
         } = {}) => {
-            if (!Number.isInteger(revision) || revision < accountQueueRevision || !Array.isArray(songIds)) return;
+            const canApplySnapshot = shouldApplyAccountQueueSnapshot({
+                revision,
+                currentRevision: accountQueueRevision,
+                songIds,
+                currentSongIds: accountQueueIds,
+                sourceSongIds,
+                currentSourceSongIds: accountQueueSourceIds,
+                queueName,
+                currentQueueName: accountQueueName,
+                hasCachedSnapshot: accountQueueSnapshotCached
+            });
+            if (!canApplySnapshot) {
+                if (
+                    revision === accountQueueRevision
+                    && accountQueueSnapshotCached
+                    && Array.isArray(songIds)
+                ) {
+                    console.warn('Se ignoró un snapshot de cola conflictivo con la revisión actual.');
+                }
+                return;
+            }
             const remotePlayback = getRemotePlaybackSession();
             if (remotePlayback && accountQueuePendingIds) {
                 try {
@@ -5225,9 +5330,9 @@ export function initMusicPlayer() {
                 && !getRemotePlaybackSession()
                 && !listeningTogetherUserId
                 && !accountQueuePendingIds;
-            const shouldApplyAccountQueueSnapshot = shouldReconcileLocalQueue
+            const shouldReconcileVisibleQueue = shouldReconcileLocalQueue
                 && !hasUnpublishedLocalQueueChanges;
-            if (shouldApplyAccountQueueSnapshot) {
+            if (shouldReconcileVisibleQueue) {
                 const tracksById = new Map(playlist.map(track => [
                     String(track?._id || track?.id || ''),
                     track
@@ -6295,6 +6400,7 @@ export function initMusicPlayer() {
             } catch (error) {
                 console.warn('Se abrió la biblioteca local, pero no se pudieron preparar todas las carátulas.', error);
             }
+            renderAllSongs();
             socket.disconnect();
             syncOfflineStatusIndicators();
             syncAccessControls();
@@ -9297,7 +9403,14 @@ export function initMusicPlayer() {
                 revision: accountQueueRevision,
                 songIds,
                 sourceSongIds,
-                queueName: sourceQueueName
+                queueName: sourceQueueName,
+                baseFingerprint: accountQueueSnapshotCached
+                    ? getAccountQueueSnapshotFingerprint({
+                        songIds: accountQueueIds,
+                        sourceSongIds: accountQueueSourceIds,
+                        queueName: accountQueueName
+                    })
+                    : ''
             }, (timeoutError, response) => {
                 if (response?.success) {
                     if (response.stale) {
@@ -9337,7 +9450,7 @@ export function initMusicPlayer() {
         });
     }
 
-    function requestAccountQueueAdd(songId) {
+    function requestAccountQueueAdd(songId, { manualClick = false } = {}) {
         const currentIds = getDisplayedAccountQueueIds();
         if (!songId || currentIds.length >= 5000) {
             showToast('La cola alcanzó el máximo de 5000 canciones.', true);
@@ -9352,7 +9465,10 @@ export function initMusicPlayer() {
                 'accountQueueAddRequest',
                 { songId: String(songId) },
                 (timeoutError, response) => {
-                    if (response?.success) return;
+                    if (response?.success) {
+                        if (manualClick) renderQueue({ scrollToTop: true });
+                        return;
+                    }
                     if (response?.stale) requestAccountQueueSnapshot();
                     showToast(response?.error || (timeoutError
                         ? 'El dispositivo que reproduce no respondió a la adición.'
@@ -9515,7 +9631,7 @@ export function initMusicPlayer() {
         renderJamControls();
     }
 
-    function addTrackToQueue(track, shouldRender = true, forceLocal = false) {
+    function addTrackToQueue(track, shouldRender = true, forceLocal = false, manualClick = false) {
         if (!track) return false;
         const trackIds = [track._id, track.id].filter(Boolean).map(String);
         const queuedTrack = playlist.find(candidate => (
@@ -9531,7 +9647,7 @@ export function initMusicPlayer() {
         const isSharedQueueFollower = sharedQueueRole === 'follower';
         if (!forceLocal && !isJamHost && !isSharedQueueFollower && !isFollowingPlayback()
             && getRemotePlaybackSession()) {
-            requestAccountQueueAdd(queuedTrack._id);
+            requestAccountQueueAdd(queuedTrack._id, { manualClick });
             return true;
         }
         if (isSharedQueueFollower) {
@@ -9573,7 +9689,7 @@ export function initMusicPlayer() {
             queueContainer.classList.add('show');
             bottomBarWrapper.classList.add('queue-open');
         }
-        if (shouldRender) renderQueue();
+        if (shouldRender) renderQueue({ scrollToTop: manualClick });
         return true;
     }
 
@@ -9871,7 +9987,7 @@ export function initMusicPlayer() {
             if (actionAddQueue) {
                 e.stopPropagation();
                 document.querySelectorAll('.song-actions-menu').forEach(m => m.classList.remove('show'));
-                if (addTrackToQueue(playlist[trackIndex], false)) renderQueue();
+                if (addTrackToQueue(playlist[trackIndex], false, false, true)) renderQueue({ scrollToTop: true });
                 return;
             }
 
@@ -10049,7 +10165,7 @@ export function initMusicPlayer() {
             if (button.dataset.songAction === 'copy') {
                 void copySongText(`${track.name || 'Canción'} - ${track.artist || 'Artista desconocido'}`, button);
             } else if (button.dataset.songAction === 'queue') {
-                addTrackToQueue(track);
+                addTrackToQueue(track, true, false, true);
                 closeMenu();
             } else if (button.dataset.songAction === 'playlist') {
                 closeMenu();
@@ -10084,7 +10200,7 @@ export function initMusicPlayer() {
                 showToast('La canción del otro dispositivo no está disponible en esta biblioteca.', true);
                 return;
             }
-            if (addTrackToQueue(track, false)) renderQueue();
+            if (addTrackToQueue(track, false, false, true)) renderQueue({ scrollToTop: true });
         });
         
         bottomBarActionMenu.querySelector('.action-add-pl').addEventListener('click', (e) => {
@@ -13570,7 +13686,7 @@ export function initMusicPlayer() {
             : 'Abrir cola');
     }
 
-    function renderQueue({ syncAccount = true, syncShared = true } = {}) {
+    function renderQueue({ syncAccount = true, syncShared = true, scrollToTop = false } = {}) {
         updateQueueSyncIndicator();
         renderJamControls();
         const remotePlayback = getRemotePlaybackSession();
@@ -13587,7 +13703,10 @@ export function initMusicPlayer() {
             }
             return;
         }
-        const previousQueueScrollTop = queueList.scrollTop;
+        const previousQueueScrollTop = getQueueScrollTop({
+            manualClick: scrollToTop,
+            previousScrollTop: queueList.scrollTop
+        });
         queueList.replaceChildren();
         const isLocalQueue = !remotePlayback && !listeningTogetherUserId && sharedQueueRole !== 'follower';
         const hasAccountQueue = Boolean(remotePlayback);
@@ -14900,6 +15019,7 @@ export function initMusicPlayer() {
             }
             return;
         }
+        updatePendingPlaybackTakeoverResumeState(audio.paused);
         if (audio.paused) {
             audio.play().catch(error => {
                 if (!isExpectedAudioPlayInterruption(error)) {

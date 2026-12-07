@@ -1,11 +1,50 @@
-export function shouldRetryPendingPlaybackTakeover({ playback, devices = [], deviceId } = {}) {
-  if (playback?.transferPending === true) return false;
-  if (!playback?.deviceId || playback.deviceId === deviceId) return true;
-  if (playback.isPlaying !== false) return false;
-  return !devices.some(device => (
-    device?.deviceId === playback.deviceId
-    && device.isConnected === true
-  ));
+export const PLAYBACK_TRANSFER_TIMEOUT_MS = 120000;
+export const PLAYBACK_TRANSFER_CLIENT_TIMEOUT_MS = 140000;
+export const PLAYBACK_TRANSFER_AUDIO_TIMEOUT_MS = 60000;
+export const PLAYBACK_TRANSFER_LOCK_MAX_AGE_MS = PLAYBACK_TRANSFER_TIMEOUT_MS + 30000;
+
+export function isPlaybackTransferLockExpired(startedAt, now = Date.now()) {
+  return !Number.isFinite(startedAt)
+    || !Number.isFinite(now)
+    || now - startedAt >= PLAYBACK_TRANSFER_LOCK_MAX_AGE_MS;
+}
+
+export function normalizePendingPlaybackTakeover(value) {
+  const pending = typeof value === 'string' ? { songId: value } : value;
+  const songId = String(pending?.songId || '').trim();
+  if (!songId) return null;
+  return {
+    requestId: typeof pending.requestId === 'string' ? pending.requestId.trim() : '',
+    songId,
+    resumeAfterTransfer: pending.resumeAfterTransfer !== false,
+    createdAt: Number.isSafeInteger(pending.createdAt) ? pending.createdAt : 0
+  };
+}
+
+export function shouldRetryPendingPlaybackTakeover({ intent } = {}) {
+  return Boolean(intent?.songId);
+}
+
+export function isPendingPlaybackTakeoverConfirmed(intent, playback, deviceId) {
+  return Boolean(
+    intent?.requestId
+    && playback?.transferRequestId === intent.requestId
+    && playback?.deviceId === deviceId
+    && String(playback?.songId || '') === intent.songId
+    && playback?.transferPending !== true
+    && playback?.isPlaying === intent.resumeAfterTransfer
+  );
+}
+
+export function getPlaybackTransferResumeState({
+  authoritative,
+  requestedResumeAfterTransfer,
+  sourceIsPlaying
+} = {}) {
+  if (authoritative === true && typeof requestedResumeAfterTransfer === 'boolean') {
+    return requestedResumeAfterTransfer;
+  }
+  return sourceIsPlaying === true;
 }
 
 export function isStaleDeferredPlaybackOwnerUpdate(update, transferId, deviceId) {
