@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  appendAccountQueueSongs,
   appendAccountQueueSong,
   applyAccountQueueAdvance,
   createPlaybackNavigationQueue,
@@ -103,6 +104,27 @@ test('remote queue additions append one song without mutating the existing snaps
   });
   assert.deepEqual(queue.songIds, ['first']);
   assert.equal(appendAccountQueueSong({ ...queue, songIds: Array(5000).fill('song') }, 'next'), null);
+});
+
+test('remote queue batches append together and enforce the total limit', () => {
+  const queue = {
+    revision: 3,
+    songIds: ['first'],
+    sourceSongIds: ['source'],
+    queueName: 'GENERAL'
+  };
+
+  assert.deepEqual(appendAccountQueueSongs(queue, ['second', 'third']), {
+    revision: 4,
+    songIds: ['first', 'second', 'third'],
+    sourceSongIds: ['source'],
+    queueName: 'GENERAL'
+  });
+  assert.equal(appendAccountQueueSongs(queue, []), null);
+  assert.equal(appendAccountQueueSongs({
+    ...queue,
+    songIds: Array(4999).fill('song')
+  }, ['one', 'two']), null);
 });
 
 test('takeover consumes only the selected account-queue item and earlier items', () => {

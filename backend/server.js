@@ -23,13 +23,14 @@ import { Server as SocketIOServer } from 'socket.io';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import {
-  appendAccountQueueSong,
+  appendAccountQueueSongs,
   getAccountQueueSnapshotFingerprint,
   isCurrentAccountQueuePlayRequest
 } from '../src/playbackQueue.js';
 import {
   isPlaybackTransferConfirmed,
   isPlaybackTransferLockExpired,
+  PLAYBACK_TRANSFER_AUDIO_TIMEOUT_MS,
   PLAYBACK_TRANSFER_TIMEOUT_MS,
   getPlaybackTransferResumeState,
   normalizePlaybackDeviceList
@@ -1181,6 +1182,7 @@ const playbackTransferLockStartedAtByUser = new Map();
 const accountQueueByUser = new Map();
 const accountQueueLoadPromisesByUser = new Map();
 const accountQueueMutationPromisesByUser = new Map();
+const accountQueueAddRequestPromisesById = new Map();
 const listenTogetherQueueSessions = new Map();
 const listenTogetherQueueSessionByUser = new Map();
 
@@ -5880,23 +5882,69 @@ if (isMainModule) {
       acknowledge(result);
     });
 
-    socket.on('accountQueueAddRequest', async ({ songId } = {}, acknowledge = () => {}) => {
-      const result = await runAccountQueueMutation(authenticatedUserId, async () => {
-        const normalizedSongId = String(songId || '');
+    socket.on('accountQueueAddRequest', async (payload = {}, acknowledge = () => {}) => {
+      const requestedSongIds = Array.isArray(payload?.songIds)
+        ? payload.songIds
+        : [payload?.songId];
+      const requestId = typeof payload?.requestId === 'string' ? payload.requestId.trim() : '';
+      const normalizedSongIds = requestedSongIds.map(songId => String(songId || '').toLowerCase());
+      if (
+        requestId.length > 128
+        || !normalizedSongIds.length
+        || normalizedSongIds.length > 5000
+        || normalizedSongIds.some(songId => !isValidObjectId(songId))
+      ) {
+        acknowledge({ success: false, error: 'Las canciones solicitadas para añadir no son válidas.' });
+        return;
+      }
+      const requestKey = requestId ? `${authenticatedUserId}:${requestId}` : '';
+      const previousRequest = requestKey
+        ? accountQueueAddRequestPromisesById.get(requestKey)
+        : null;
+      if (previousRequest) {
+        if (
+          !Array.isArray(previousRequest.songIds)
+          || previousRequest.songIds.length !== normalizedSongIds.length
+          || previousRequest.songIds.some((songId, index) => songId !== normalizedSongIds[index])
+        ) {
+          acknowledge({ success: false, error: 'El identificador de solicitud ya fue utilizado.' });
+          return;
+        }
+        const previousResult = previousRequest.promise
+          ? await previousRequest.promise
+          : previousRequest.result;
+        if (previousResult?.success) {
+          try {
+            const snapshot = await getFreshAccountQueueSnapshot();
+            acknowledge({ ...previousResult, snapshot });
+          } catch (error) {
+            console.error('No se pudo confirmar una adición previa a la cola de la cuenta.', error);
+            acknowledge({
+              success: false,
+              error: 'No se pudo confirmar la adición a la cola.'
+            });
+          }
+        } else {
+          acknowledge(previousResult);
+        }
+        return;
+      }
+      const mutationPromise = runAccountQueueMutation(authenticatedUserId, async () => {
         const playback = playbackStateByUser.get(authenticatedUserId);
         if (playback?.transferPending === true) {
           return { success: false, ownerUnresponsive: true, error: 'La reproducción se está transfiriendo a otro dispositivo.' };
         }
-        if (!isValidObjectId(normalizedSongId)) {
-          return { success: false, error: 'La canción solicitada no es válida.' };
-        }
         try {
-          if (!(await Song.exists({ _id: normalizedSongId }))) {
-            return { success: false, error: 'La canción ya no está disponible.' };
+          const uniqueSongIds = [...new Set(normalizedSongIds)];
+          const availableSongIds = new Set((await Song.find({ _id: { $in: uniqueSongIds } })
+            .select('_id')
+            .lean()).map(song => String(song._id).toLowerCase()));
+          if (uniqueSongIds.some(songId => !availableSongIds.has(songId))) {
+            return { success: false, error: 'Una o más canciones ya no están disponibles.' };
           }
           for (let attempt = 0; attempt < 3; attempt += 1) {
             const previousQueue = await getFreshAccountQueueSnapshot();
-            const nextQueue = appendAccountQueueSong(previousQueue, normalizedSongId);
+            const nextQueue = appendAccountQueueSongs(previousQueue, normalizedSongIds);
             if (!nextQueue) {
               return { success: false, error: 'La cola alcanzó el máximo de 5000 canciones.' };
             }
@@ -5933,7 +5981,7 @@ if (isMainModule) {
             };
             accountQueueByUser.set(authenticatedUserId, queue);
             io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', queue);
-            return { success: true, revision: queue.revision };
+            return { success: true, revision: queue.revision, snapshot: queue };
           }
           const latestQueue = await getFreshAccountQueueSnapshot();
           socket.emit('accountQueueSnapshot', latestQueue);
@@ -5948,6 +5996,30 @@ if (isMainModule) {
           return { success: false, error: 'No se pudo añadir la canción a la cola.' };
         }
       });
+      if (requestKey) {
+        accountQueueAddRequestPromisesById.set(requestKey, {
+          songIds: normalizedSongIds,
+          promise: mutationPromise
+        });
+      }
+      const result = await mutationPromise;
+      if (requestKey) {
+        if (result?.success) {
+          accountQueueAddRequestPromisesById.set(requestKey, {
+            songIds: normalizedSongIds,
+            result: {
+              success: true,
+              revision: result.revision
+            }
+          });
+          for (const [key, value] of accountQueueAddRequestPromisesById) {
+            if (accountQueueAddRequestPromisesById.size <= 1024) break;
+            if (!value?.promise) accountQueueAddRequestPromisesById.delete(key);
+          }
+        } else if (accountQueueAddRequestPromisesById.get(requestKey)?.promise === mutationPromise) {
+          accountQueueAddRequestPromisesById.delete(requestKey);
+        }
+      }
       acknowledge(result);
     });
 
@@ -6136,7 +6208,7 @@ if (isMainModule) {
           return;
         }
         const currentPosition = queue.songIds.indexOf(normalizedSongId);
-        ownerSocket.timeout(5000).emit(
+        ownerSocket.timeout(PLAYBACK_TRANSFER_AUDIO_TIMEOUT_MS).emit(
           'accountQueuePlayCommand',
           {
             songId: normalizedSongId,

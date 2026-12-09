@@ -179,20 +179,27 @@ export function isCurrentAccountQueuePlayRequest({
 }
 
 export function appendAccountQueueSong(queue, songId) {
-  const normalizedSongId = String(songId || '');
+  return appendAccountQueueSongs(queue, [songId]);
+}
+
+export function appendAccountQueueSongs(queue, songIds) {
+  const normalizedSongIds = Array.isArray(songIds)
+    ? songIds.map(songId => String(songId || ''))
+    : [];
   if (
     !queue
     || !Number.isSafeInteger(queue.revision)
     || queue.revision < 0
     || queue.revision >= Number.MAX_SAFE_INTEGER
     || !Array.isArray(queue.songIds)
-    || queue.songIds.length >= 5000
-    || !normalizedSongId
+    || !normalizedSongIds.length
+    || normalizedSongIds.some(songId => !songId)
+    || queue.songIds.length + normalizedSongIds.length > 5000
   ) return null;
   return {
     ...queue,
     revision: queue.revision + 1,
-    songIds: [...queue.songIds, normalizedSongId]
+    songIds: [...queue.songIds, ...normalizedSongIds]
   };
 }
 
