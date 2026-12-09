@@ -36,6 +36,23 @@ export function isPendingPlaybackTakeoverConfirmed(intent, playback, deviceId) {
   );
 }
 
+export function isPlaybackTransferConfirmed(
+  playback,
+  { transferId, targetDeviceId, shouldResumeAfterTransfer } = {}
+) {
+  return Boolean(
+    typeof transferId === 'string'
+    && transferId
+    && typeof targetDeviceId === 'string'
+    && targetDeviceId
+    && typeof shouldResumeAfterTransfer === 'boolean'
+    && playback?.transferId === transferId
+    && playback.deviceId === targetDeviceId
+    && playback.transferPending !== true
+    && playback.isPlaying === shouldResumeAfterTransfer
+  );
+}
+
 export function getPlaybackTransferResumeState({
   authoritative,
   requestedResumeAfterTransfer,
@@ -148,9 +165,11 @@ export function createPlaybackTransferSingleFlight() {
     if (existing) return existing;
 
     const promise = Promise.resolve().then(operation).then(result => {
-      completedTransfers.set(key, { result, completedAt: Date.now() });
-      while (completedTransfers.size > completedTransferLimit) {
-        completedTransfers.delete(completedTransfers.keys().next().value);
+      if (result?.success === true) {
+        completedTransfers.set(key, { result, completedAt: Date.now() });
+        while (completedTransfers.size > completedTransferLimit) {
+          completedTransfers.delete(completedTransfers.keys().next().value);
+        }
       }
       return result;
     });

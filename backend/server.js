@@ -23,10 +23,12 @@ import { Server as SocketIOServer } from 'socket.io';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import {
+  appendAccountQueueSong,
   getAccountQueueSnapshotFingerprint,
   isCurrentAccountQueuePlayRequest
 } from '../src/playbackQueue.js';
 import {
+  isPlaybackTransferConfirmed,
   isPlaybackTransferLockExpired,
   PLAYBACK_TRANSFER_TIMEOUT_MS,
   getPlaybackTransferResumeState,
@@ -5885,42 +5887,68 @@ if (isMainModule) {
         if (playback?.transferPending === true) {
           return { success: false, ownerUnresponsive: true, error: 'La reproducción se está transfiriendo a otro dispositivo.' };
         }
-        const ownerSocket = playback?.deviceId ? getPlaybackOwnerSocket(playback) : null;
         if (!isValidObjectId(normalizedSongId)) {
           return { success: false, error: 'La canción solicitada no es válida.' };
-        }
-        if (!ownerSocket) {
-          return {
-            success: false,
-            ownerDisconnected: true,
-            error: 'El dispositivo que reproduce no está conectado.'
-          };
         }
         try {
           if (!(await Song.exists({ _id: normalizedSongId }))) {
             return { success: false, error: 'La canción ya no está disponible.' };
           }
-          return { forwardTo: ownerSocket, songId: normalizedSongId };
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            const previousQueue = await getFreshAccountQueueSnapshot();
+            const nextQueue = appendAccountQueueSong(previousQueue, normalizedSongId);
+            if (!nextQueue) {
+              return { success: false, error: 'La cola alcanzó el máximo de 5000 canciones.' };
+            }
+            const revisionFilter = previousQueue.revision === 0
+              ? {
+                $or: [
+                  { accountQueueRevision: 0 },
+                  { accountQueueRevision: { $exists: false } }
+                ]
+              }
+              : { accountQueueRevision: previousQueue.revision };
+            const persistedQueue = await User.findOneAndUpdate(
+              { _id: authenticatedUserId, ...revisionFilter },
+              {
+                $set: { accountQueue: nextQueue.songIds },
+                $inc: { accountQueueRevision: 1 }
+              },
+              { new: true }
+            )
+              .select('accountQueue accountQueueSourceSongIds accountQueueName accountQueueRevision')
+              .lean();
+            if (!persistedQueue) continue;
+            const queue = {
+              revision: Math.max(0, Number(persistedQueue.accountQueueRevision) || 0),
+              songIds: Array.isArray(persistedQueue.accountQueue)
+                ? persistedQueue.accountQueue.map(String)
+                : [],
+              sourceSongIds: Array.isArray(persistedQueue.accountQueueSourceSongIds)
+                ? persistedQueue.accountQueueSourceSongIds.map(String)
+                : [],
+              queueName: typeof persistedQueue.accountQueueName === 'string' && persistedQueue.accountQueueName.trim()
+                ? persistedQueue.accountQueueName.trim()
+                : 'GENERAL'
+            };
+            accountQueueByUser.set(authenticatedUserId, queue);
+            io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', queue);
+            return { success: true, revision: queue.revision };
+          }
+          const latestQueue = await getFreshAccountQueueSnapshot();
+          socket.emit('accountQueueSnapshot', latestQueue);
+          return {
+            success: false,
+            stale: true,
+            revision: latestQueue.revision,
+            error: 'La cola cambió. Vuelve a intentarlo.'
+          };
         } catch (error) {
           console.error('No se pudo añadir una canción a la cola de la cuenta.', error);
           return { success: false, error: 'No se pudo añadir la canción a la cola.' };
         }
       });
-      if (!result?.forwardTo) {
-        acknowledge(result);
-        return;
-      }
-      result.forwardTo.timeout(7000).emit(
-        'accountQueueAddCommand',
-        { songId: result.songId },
-        (deliveryError, response) => acknowledge(deliveryError
-          ? {
-            success: false,
-            ownerUnresponsive: true,
-            error: 'El dispositivo que reproduce no respondió.'
-          }
-          : response || { success: false, error: 'No se pudo añadir la canción a la cola.' })
-      );
+      acknowledge(result);
     });
 
     const normalizeAccountQueueSongIds = async songIds => {
@@ -6086,7 +6114,8 @@ if (isMainModule) {
           requestedRevision: revision,
           currentRevision: queue.revision,
           songId: normalizedSongId,
-          songIds: queue.songIds
+          songIds: queue.songIds,
+          sourceSongIds: queue.sourceSongIds
         })) {
           acknowledge({
             success: false,
@@ -6497,15 +6526,26 @@ if (isMainModule) {
             }
           }
         }
-        const transferSucceeded = currentPlayback?.transferId === transferId
-          && currentPlayback.deviceId === normalizedTargetDeviceId
-          && currentPlayback.transferPending !== true
-          && currentPlayback.isPlaying === shouldResumeAfterTransfer;
-        if (transferSucceeded) playbackSocketByUser.set(authenticatedUserId, targetSocket.id);
-        if (!transferSucceeded && currentPlayback?.transferId === transferId) {
-          await failTransfer('No se pudo confirmar la reproducción en el dispositivo de destino.');
+        const transferSucceeded = isPlaybackTransferConfirmed(currentPlayback, {
+          transferId,
+          targetDeviceId: normalizedTargetDeviceId,
+          shouldResumeAfterTransfer
+        });
+        if (!transferSucceeded) {
+          if (currentPlayback?.transferId === transferId) {
+            await failTransfer('No se pudo confirmar la reproducción en el dispositivo de destino.');
+          } else {
+            clearTransferTarget();
+            clearTransferLock();
+            acknowledgeResult({
+              success: false,
+              superseded: true,
+              error: 'La transferencia fue reemplazada por un estado de reproducción más reciente.'
+            });
+          }
           return;
         }
+        playbackSocketByUser.set(authenticatedUserId, targetSocket.id);
         clearTransferTarget();
         clearTransferLock();
         acknowledgeResult({ success: true, requestId });

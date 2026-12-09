@@ -162,15 +162,38 @@ export function isCurrentAccountQueuePlayRequest({
   requestedRevision,
   currentRevision,
   songId,
-  songIds
+  songIds,
+  sourceSongIds = []
 } = {}) {
   const normalizedSongId = String(songId || '');
   return Number.isSafeInteger(requestedRevision)
+    && requestedRevision >= 0
     && Number.isSafeInteger(currentRevision)
-    && requestedRevision === currentRevision
+    && currentRevision >= 0
+    && requestedRevision <= currentRevision
     && Boolean(normalizedSongId)
-    && Array.isArray(songIds)
-    && songIds.some(id => String(id) === normalizedSongId);
+    && (
+      (Array.isArray(songIds) && songIds.some(id => String(id) === normalizedSongId))
+      || (Array.isArray(sourceSongIds) && sourceSongIds.some(id => String(id) === normalizedSongId))
+    );
+}
+
+export function appendAccountQueueSong(queue, songId) {
+  const normalizedSongId = String(songId || '');
+  if (
+    !queue
+    || !Number.isSafeInteger(queue.revision)
+    || queue.revision < 0
+    || queue.revision >= Number.MAX_SAFE_INTEGER
+    || !Array.isArray(queue.songIds)
+    || queue.songIds.length >= 5000
+    || !normalizedSongId
+  ) return null;
+  return {
+    ...queue,
+    revision: queue.revision + 1,
+    songIds: [...queue.songIds, normalizedSongId]
+  };
 }
 
 export function getQueueAdvanceCount(previousIds, nextIds) {

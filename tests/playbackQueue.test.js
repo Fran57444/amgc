@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  appendAccountQueueSong,
   applyAccountQueueAdvance,
   createPlaybackNavigationQueue,
   getQueueAdvanceCount,
@@ -19,6 +20,7 @@ import {
 import {
   createPlaybackTransferSingleFlight,
   getPlaybackTransferResumeState,
+  isPlaybackTransferConfirmed,
   isPlaybackTransferLockExpired,
   isPendingPlaybackTakeoverConfirmed,
   isNewPlaybackTransfer,
@@ -49,6 +51,58 @@ test('manual queue clicks reset scroll while other updates preserve it', () => {
   assert.equal(getQueueScrollTop({ manualClick: true, previousScrollTop: 640 }), 0);
   assert.equal(getQueueScrollTop({ manualClick: false, previousScrollTop: 640 }), 640);
   assert.equal(getQueueScrollTop({ manualClick: false, previousScrollTop: -20 }), 0);
+});
+
+test('queue playback accepts an older revision only while the selected song remains queued', () => {
+  assert.equal(isCurrentAccountQueuePlayRequest({
+    requestedRevision: 4,
+    currentRevision: 5,
+    songId: 'selected',
+    songIds: ['selected', 'later']
+  }), true);
+  assert.equal(isCurrentAccountQueuePlayRequest({
+    requestedRevision: 6,
+    currentRevision: 5,
+    songId: 'selected',
+    songIds: ['selected', 'later']
+  }), false);
+  assert.equal(isCurrentAccountQueuePlayRequest({
+    requestedRevision: 4,
+    currentRevision: 5,
+    songId: 'removed',
+    songIds: ['selected', 'later']
+  }), false);
+  assert.equal(isCurrentAccountQueuePlayRequest({
+    requestedRevision: 4,
+    currentRevision: 5,
+    songId: 'source-track',
+    songIds: ['selected', 'later'],
+    sourceSongIds: ['source-track']
+  }), true);
+  assert.equal(isCurrentAccountQueuePlayRequest({
+    requestedRevision: -1,
+    currentRevision: 5,
+    songId: 'selected',
+    songIds: ['selected']
+  }), false);
+});
+
+test('remote queue additions append one song without mutating the existing snapshot', () => {
+  const queue = {
+    revision: 3,
+    songIds: ['first'],
+    sourceSongIds: ['source'],
+    queueName: 'GENERAL'
+  };
+
+  assert.deepEqual(appendAccountQueueSong(queue, 'second'), {
+    revision: 4,
+    songIds: ['first', 'second'],
+    sourceSongIds: ['source'],
+    queueName: 'GENERAL'
+  });
+  assert.deepEqual(queue.songIds, ['first']);
+  assert.equal(appendAccountQueueSong({ ...queue, songIds: Array(5000).fill('song') }, 'next'), null);
 });
 
 test('takeover consumes only the selected account-queue item and earlier items', () => {
@@ -182,7 +236,7 @@ test('account queue wraps to the beginning only after its current source reaches
   assert.deepEqual(getQueueIndicesWithWrap([0, 1, 2], 8), [0, 1, 2]);
 });
 
-test('account queue play requests require the current revision and membership', () => {
+test('account queue play requests accept older revisions when membership remains current', () => {
   const request = {
     requestedRevision: 12,
     currentRevision: 12,
@@ -191,7 +245,7 @@ test('account queue play requests require the current revision and membership', 
   };
 
   assert.equal(isCurrentAccountQueuePlayRequest(request), true);
-  assert.equal(isCurrentAccountQueuePlayRequest({ ...request, requestedRevision: 11 }), false);
+  assert.equal(isCurrentAccountQueuePlayRequest({ ...request, requestedRevision: 11 }), true);
   assert.equal(isCurrentAccountQueuePlayRequest({ ...request, requestedRevision: '10' }), false);
   assert.equal(isCurrentAccountQueuePlayRequest({ ...request, songId: 'removed-song' }), false);
   assert.equal(isCurrentAccountQueuePlayRequest({ ...request, requestedRevision: undefined }), false);
@@ -339,6 +393,35 @@ test('playback transfer locks expire only after their recovery window', () => {
   assert.equal(isPlaybackTransferLockExpired(NaN, 1000), true);
 });
 
+test('a transfer is confirmed only while its exact target state remains current', () => {
+  const transfer = {
+    transferId: 'transfer-current',
+    targetDeviceId: 'device-target',
+    shouldResumeAfterTransfer: true
+  };
+  const committedPlayback = {
+    transferId: transfer.transferId,
+    deviceId: transfer.targetDeviceId,
+    transferPending: false,
+    isPlaying: true
+  };
+
+  assert.equal(isPlaybackTransferConfirmed(committedPlayback, transfer), true);
+  assert.equal(isPlaybackTransferConfirmed({
+    ...committedPlayback,
+    transferId: 'transfer-newer'
+  }, transfer), false);
+  assert.equal(isPlaybackTransferConfirmed({
+    ...committedPlayback,
+    deviceId: 'device-other'
+  }, transfer), false);
+  assert.equal(isPlaybackTransferConfirmed({
+    ...committedPlayback,
+    transferPending: true
+  }, transfer), false);
+  assert.equal(isPlaybackTransferConfirmed(committedPlayback, {}), false);
+});
+
 test('duplicate transfer commands share one activation and its result', async () => {
   const runTransfer = createPlaybackTransferSingleFlight();
   let activationCount = 0;
@@ -374,6 +457,22 @@ test('a failed transfer activation does not block a later retry', async () => {
   }), /temporary failure/);
 
   assert.deepEqual(await runTransfer('transfer-2', () => {
+    activationCount += 1;
+    return { success: true };
+  }), { success: true });
+  assert.equal(activationCount, 2);
+});
+
+test('a resolved transfer failure is retried for the same transfer ID', async () => {
+  const runTransfer = createPlaybackTransferSingleFlight();
+  let activationCount = 0;
+
+  assert.deepEqual(await runTransfer('transfer-retry', () => {
+    activationCount += 1;
+    return { success: false, error: 'temporary failure' };
+  }), { success: false, error: 'temporary failure' });
+
+  assert.deepEqual(await runTransfer('transfer-retry', () => {
     activationCount += 1;
     return { success: true };
   }), { success: true });
