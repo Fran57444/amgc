@@ -18,6 +18,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Readable } from 'node:stream';
 import ytdl from '@distube/ytdl-core';
 import youtubedl from 'youtube-dl-exec';
+import { parseYtDlpDownloadProgress } from './youtubeDownloadProgress.js';
 import ffmpegPath from 'ffmpeg-static';
 import { Server as SocketIOServer } from 'socket.io';
 import bcrypt from 'bcryptjs';
@@ -1668,7 +1669,7 @@ function convertAudioToMp3(inputBuffer) {
   return convertAudioStreamToMp3(Readable.from([inputBuffer]));
 }
 
-async function downloadWithYtDlp(ytLink) {
+async function downloadWithYtDlp(ytLink, onProgress = () => {}) {
   const temporaryDirectory = path.resolve(process.cwd(), 'tmp');
   await fs.promises.mkdir(temporaryDirectory, { recursive: true });
   const temporaryInput = path.join(temporaryDirectory, `youtube-${Date.now()}.%(ext)s`);
@@ -1681,6 +1682,9 @@ async function downloadWithYtDlp(ytLink) {
       httpChunkSize: '10M',
       noPlaylist: true,
       noWarnings: true,
+      noColor: true,
+      newline: true,
+      progressTemplate: 'download:AMGC_YTDLP_PROGRESS:%(progress._percent_str)s',
       noCheckCertificates: true,
       print: 'after_move:%(title)s',
       addHeader: 'referer:https://www.youtube.com/'
@@ -1690,7 +1694,30 @@ async function downloadWithYtDlp(ytLink) {
       ytDlpOptions.cookiefile = process.env.YOUTUBE_COOKIES_FILE;
     }
 
-    const output = await youtubedl(ytLink, ytDlpOptions);
+    const subprocess = youtubedl.exec(ytLink, ytDlpOptions);
+    let lastPercent = -1;
+    const reportProgressLine = line => {
+      const percent = parseYtDlpDownloadProgress(line);
+      if (percent === null || percent <= lastPercent) return;
+      lastPercent = percent;
+      onProgress({ phase: 'download', percent });
+    };
+    const createProgressStreamObserver = stream => {
+      let buffer = '';
+      stream.on('data', chunk => {
+        buffer += chunk.toString();
+        const lines = buffer.split(/\r\n|\n|\r/);
+        buffer = lines.pop() || '';
+        lines.forEach(reportProgressLine);
+      });
+      return () => reportProgressLine(buffer);
+    };
+    const flushStdoutProgress = createProgressStreamObserver(subprocess.stdout);
+    const flushStderrProgress = createProgressStreamObserver(subprocess.stderr);
+    const result = await subprocess;
+    flushStdoutProgress();
+    flushStderrProgress();
+    const output = result.stdout;
 
     const downloadedFiles = await fs.promises.readdir(temporaryDirectory);
     const inputFileName = downloadedFiles
@@ -1703,6 +1730,7 @@ async function downloadWithYtDlp(ytLink) {
     const inputBuffer = await fs.promises.readFile(inputFilePath);
     const title = String(output || 'audio').trim().split(/\r?\n/).pop() || 'audio';
 
+    onProgress({ phase: 'processing', percent: 100 });
     return { title, buffer: await convertAudioToMp3(inputBuffer), inputFilePath };
   } finally {
     const temporaryFiles = await fs.promises.readdir(temporaryDirectory).catch(() => []);
@@ -1714,9 +1742,9 @@ async function downloadWithYtDlp(ytLink) {
   }
 }
 
-async function downloadYoutubeAudio(ytLink) {
+async function downloadYoutubeAudio(ytLink, onProgress = () => {}) {
   try {
-    return await downloadWithYtDlp(ytLink);
+    return await downloadWithYtDlp(ytLink, onProgress);
   } catch (ytDlpError) {
     const requestSource = desktopDownloaderOnly ? 'este equipo' : 'el servidor alojado';
     if (/429|too many requests|rate limit/i.test(ytDlpError.message || '')) {
@@ -1729,6 +1757,15 @@ async function downloadYoutubeAudio(ytLink) {
     try {
       const info = await ytdl.getInfo(ytLink);
       const audioStream = ytdl(ytLink, { quality: 'highestaudio', filter: 'audioonly' });
+      audioStream.on('progress', (_chunkLength, downloadedBytes, totalBytes) => {
+        if (totalBytes > 0) {
+          onProgress({
+            phase: 'download',
+            percent: Math.min(100, (downloadedBytes / totalBytes) * 100)
+          });
+        }
+      });
+      audioStream.once('end', () => onProgress({ phase: 'processing', percent: 100 }));
       return {
         title: info.videoDetails.title || 'audio',
         buffer: await convertAudioStreamToMp3(audioStream)
@@ -1773,7 +1810,24 @@ app.post('/desktop/yt-download', async (req, res) => {
     if (!isValidYoutubeUrl(ytLink)) {
       return res.status(400).json({ error: 'El enlace de YouTube no es válido.' });
     }
-    const { title, buffer } = await downloadYoutubeAudio(ytLink);
+    const progressId = req.body.progressId;
+    if (progressId !== undefined && (
+      typeof progressId !== 'string'
+      || !/^[a-zA-Z0-9_-]{1,100}$/.test(progressId)
+    )) {
+      return res.status(400).json({ error: 'El identificador de progreso no es válido.' });
+    }
+    const onProgress = progressId
+      ? progress => {
+        if (desktopDownloaderOnly && process.stdout.writable) {
+          process.stdout.write(`AMGC_DESKTOP_YT_PROGRESS:${JSON.stringify({
+            requestId: progressId,
+            ...progress
+          })}\n`);
+        }
+      }
+      : undefined;
+    const { title, buffer } = await downloadYoutubeAudio(ytLink, onProgress);
     if (saveLocally !== true) {
       res.set('Content-Type', 'audio/mpeg');
       res.set('X-Amgc-Audio-Title', encodeURIComponent(title));

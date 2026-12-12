@@ -98,7 +98,7 @@ export function createSongListRenderer({
                     item.setAttribute('aria-busy', 'true');
                     item.innerHTML = `
                         <span class="song-cover-loading">
-                            ${createImageMarkup(pendingSong.cover || '', 'item-cover')}
+                            ${createImageMarkup(getSongCover(pendingSong), 'item-cover')}
                             <span class="song-loading-spinner" role="status" aria-label="Procesando canción"></span>
                         </span>
                         <div class="all-songs-item-info">

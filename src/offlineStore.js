@@ -170,6 +170,13 @@ export async function getOfflineMedia(key) {
     return readRecord('media', key);
 }
 
+export function hasOfflineMediaPayload(record) {
+    return Boolean(
+        record?.blob?.size > 0
+        || (typeof record?.localPath === 'string' && record.localPath.trim())
+    );
+}
+
 export async function getOfflineMediaIndex() {
     const database = await openDatabase();
     return new Promise((resolve, reject) => {
@@ -182,7 +189,7 @@ export async function getOfflineMediaIndex() {
                 resolve(records);
                 return;
             }
-            if (cursor.value.blob?.size > 0) {
+            if (hasOfflineMediaPayload(cursor.value)) {
                 records.set(cursor.value.key, cursor.value.sourceUrl || '');
             }
             cursor.continue();
@@ -208,7 +215,7 @@ export async function getOfflineAudioSongIds(isCurrentSource = null) {
             try {
                 if (
                     match
-                    && isOfflineModeAudioRecord(record)
+                    && isOfflineAudioRecord(record)
                     && (!isCurrentSource || isCurrentSource(match[1], record.sourceUrl || ''))
                 ) {
                     songIds.add(match[1]);
@@ -223,11 +230,10 @@ export async function getOfflineAudioSongIds(isCurrentSource = null) {
     });
 }
 
-export function isOfflineModeAudioRecord(record) {
+export function isOfflineAudioRecord(record) {
     return Boolean(
         /^song:.+:audio$/.test(record?.key || '')
-        && record.offlineMode === true
-        && record.blob?.size > 0
+        && hasOfflineMediaPayload(record)
     );
 }
 
@@ -240,7 +246,7 @@ export async function markOfflineMediaForOfflineMode(key) {
         let found = false;
         request.onsuccess = () => {
             const record = request.result;
-            if (!record?.blob || record.blob.size <= 0) return;
+            if (!hasOfflineMediaPayload(record)) return;
             found = true;
             if (record.offlineMode !== true) store.put({ ...record, offlineMode: true });
         };

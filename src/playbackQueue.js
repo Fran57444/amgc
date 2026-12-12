@@ -2,6 +2,12 @@ export function getQueueScrollTop({ manualClick = false, previousScrollTop = 0 }
   return manualClick ? 0 : Math.max(0, Number(previousScrollTop) || 0);
 }
 
+export function getSkippedQueueIndices(queueIndices, selectedTrackIndex) {
+  if (!Array.isArray(queueIndices) || !Number.isInteger(selectedTrackIndex)) return [];
+  const selectedPosition = queueIndices.indexOf(selectedTrackIndex);
+  return selectedPosition > 0 ? queueIndices.slice(0, selectedPosition) : [];
+}
+
 export function selectUpcomingQueueItem(queue, index) {
   if (!Array.isArray(queue) || !Number.isInteger(index) || index < 0 || index >= queue.length) {
     return null;
@@ -158,6 +164,26 @@ export function createPlaybackNavigationQueue(onError = () => {}) {
   };
 }
 
+export function isCurrentPlaybackNavigationSnapshot(snapshot, pendingSnapshot, loadSequence) {
+  return Boolean(
+    snapshot
+    && snapshot === pendingSnapshot
+    && snapshot.loadSequence === loadSequence
+  );
+}
+
+export function shouldRestoreSavedPlayback({
+  currentTrackId = '',
+  currentLoadSequence,
+  expectedLoadSequence
+} = {}) {
+  return Boolean(
+    !String(currentTrackId || '')
+    && Number.isSafeInteger(currentLoadSequence)
+    && currentLoadSequence === expectedLoadSequence
+  );
+}
+
 export function isCurrentAccountQueuePlayRequest({
   requestedRevision,
   currentRevision,
@@ -201,6 +227,28 @@ export function appendAccountQueueSongs(queue, songIds) {
     revision: queue.revision + 1,
     songIds: [...queue.songIds, ...normalizedSongIds]
   };
+}
+
+export function isAccountQueueAddBatchConfirmed(snapshot, batch) {
+  return Boolean(
+    batch?.sent === true
+    && Number.isSafeInteger(snapshot?.revision)
+    && Number.isSafeInteger(batch.baseRevision)
+    && snapshot.revision > batch.baseRevision
+    && Array.isArray(snapshot.songIds)
+    && Array.isArray(batch.songIds)
+    && batch.songIds.length > 0
+    && snapshot.songIds.length >= batch.songIds.length
+    && batch.songIds.every((songId, index) => (
+      String(snapshot.songIds[snapshot.songIds.length - batch.songIds.length + index])
+      === String(songId)
+    ))
+  );
+}
+
+export function isQueueTrackPlayable({ hasSource, hasOfflineAudio, offlineOnly, online } = {}) {
+  if (online !== true || offlineOnly === true) return hasOfflineAudio === true;
+  return hasSource === true || hasOfflineAudio === true;
 }
 
 export function getQueueAdvanceCount(previousIds, nextIds) {

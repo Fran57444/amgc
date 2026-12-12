@@ -48,8 +48,19 @@ contextBridge.exposeInMainWorld('amgcDesktop', {
             if (legacyStorageCallback === callback) legacyStorageCallback = null;
         };
     },
-    downloadYoutubeAudio: (ytLink, fileName) => ipcRenderer.invoke('amgc:download-youtube', ytLink, fileName),
+    downloadYoutubeAudio: (ytLink, fileName, saveLocally = false, progressId = '') => ipcRenderer.invoke(
+        'amgc:download-youtube',
+        ytLink,
+        fileName,
+        saveLocally,
+        progressId
+    ),
     uploadYoutubeSong: payload => ipcRenderer.invoke('amgc:upload-youtube-song', payload),
+    subscribeYoutubeDownloadProgress: callback => {
+        const listener = (_event, progress) => callback(progress);
+        ipcRenderer.on('amgc:youtube-download-progress', listener);
+        return () => ipcRenderer.removeListener('amgc:youtube-download-progress', listener);
+    },
     getDeviceName: () => ipcRenderer.invoke('amgc:device-name'),
     setDiscordPresence: presence => ipcRenderer.invoke('amgc:discord-presence', presence),
     getDiscordPresenceStatus: () => ipcRenderer.invoke('amgc:discord-status'),
@@ -79,11 +90,12 @@ contextBridge.exposeInMainWorld('amgcDesktop', {
         'amgc:taskbar-playback-state',
         Boolean(isPlaying)
     ),
-    saveYoutubeAudioLocally: (ytLink, fileName) => ipcRenderer.invoke(
+    saveYoutubeAudioLocally: (ytLink, fileName, progressId = '') => ipcRenderer.invoke(
         'amgc:download-youtube',
         ytLink,
         fileName,
-        true
+        true,
+        progressId
     ),
     openLocalMp3Folder: () => ipcRenderer.invoke('amgc:open-local-mp3-folder')
 });

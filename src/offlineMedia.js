@@ -5,8 +5,43 @@ import {
     markOfflineMediaForOfflineMode,
     saveOfflineMedia
 } from './offlineStore.js';
+import { isDefaultArtworkUrl } from './imageUtils.js';
 
 const OFFLINE_RESOURCE_TIMEOUT_MS = 60000;
+
+export function getPlaybackAudioUrl({
+    cachedUrl = '',
+    sourceUrl = '',
+    online = false,
+    offlineOnly = false
+} = {}) {
+    if (typeof cachedUrl === 'string' && cachedUrl.trim()) return cachedUrl;
+    if (!online || offlineOnly) return '';
+    return typeof sourceUrl === 'string' ? sourceUrl : '';
+}
+
+export function getDriveAudioErrorHandlingMode({
+    androidNative = false,
+    online = false,
+    offlineOnly = false,
+    autoplay = false,
+    cached = false,
+    fallbackStarted = false,
+    playbackStartPending = false,
+    isDriveAudio = false,
+    errorCode
+} = {}) {
+    const isRecoverable = androidNative
+        && online
+        && !offlineOnly
+        && autoplay
+        && !cached
+        && !fallbackStarted
+        && isDriveAudio
+        && [2, 4].includes(errorCode);
+    if (!isRecoverable) return 'report';
+    return playbackStartPending ? 'defer' : 'recover';
+}
 
 function getDriveFileId(resource, baseUrl = 'https://amgc.invalid') {
     try {
@@ -90,8 +125,8 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
         return getStoredOfflineAudioSongIds((songId, cachedSource) => {
             const song = songsById.get(songId);
             const source = song?.path || song?.audioUrl;
-            return Boolean(source
-                && sameMediaSource(cachedSource, getOfflineResourceUrl(source)));
+            return !source || !cachedSource
+                || sameMediaSource(cachedSource, getOfflineResourceUrl(source));
         });
     }
 
@@ -111,7 +146,7 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
         const fileId = getDriveFileId(sourceUrl);
         if (!fileId) return null;
         try {
-            await cacheRemoteResource(key, sourceUrl);
+            await cacheRemoteResource(key, sourceUrl, true);
         } catch (error) {
             if (!navigator.onLine || !(error.cause instanceof TypeError)) throw error;
             updateStatus(
@@ -125,9 +160,11 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
         return getOfflineObjectUrl(key, sourceUrl);
     }
 
-    async function getOfflineImageUrl(resourceType, id, kind, key) {
+    async function getOfflineImageUrl(resourceType, id, kind, key, expectedSource = '') {
         const record = await getOfflineMedia(key);
         if (!record?.blob || record.blob.size <= 0) return '';
+        if (expectedSource && record.sourceUrl
+            && !sameMediaSource(record.sourceUrl, getOfflineResourceUrl(expectedSource))) return '';
         if (navigator.serviceWorker?.controller) {
             return `/__offline/${resourceType}/${encodeURIComponent(String(id))}/${kind}`;
         }
@@ -136,24 +173,26 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
 
     async function hydrateOfflineSongCovers(songs) {
         await Promise.all(songs.map(async song => {
-            if (!song.cover) return;
+            if (!song.cover || isDefaultArtworkUrl(song.cover)) return;
             song.localCover = await getOfflineImageUrl(
                 'song',
                 song._id,
                 'cover',
-                `song:${song._id}:cover`
+                `song:${song._id}:cover`,
+                song.cover
             );
         }));
     }
 
     async function hydrateOfflinePlaylistCovers(playlists) {
         await Promise.all(playlists.map(async playlistItem => {
-            if (!playlistItem.photo || playlistItem.photo === '/img/vinculo.png') return;
+            if (!playlistItem.photo || isDefaultArtworkUrl(playlistItem.photo)) return;
             playlistItem.localPhoto = await getOfflineImageUrl(
                 'playlist',
                 playlistItem.id,
                 'photo',
-                `playlist:${playlistItem.id}:photo`
+                `playlist:${playlistItem.id}:photo`,
+                playlistItem.photo
             );
         }));
     }
@@ -256,7 +295,8 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
                 const addResource = (key, url) => {
                     if (typeof url !== 'string') return;
                     const normalizedUrl = url.trim();
-                    if (!normalizedUrl || /^(?:data|blob):/i.test(normalizedUrl)) return;
+                    if (!normalizedUrl || /^(?:data|blob):/i.test(normalizedUrl)
+                        || isDefaultArtworkUrl(normalizedUrl)) return;
                     resources.set(key, normalizedUrl);
                 };
                 state.playlist.forEach(song => {

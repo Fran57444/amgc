@@ -8,15 +8,20 @@ import {
   getQueueAdvanceCount,
   getQueueIndicesWithWrap,
   getQueueScrollTop,
+  getSkippedQueueIndices,
   getAccountQueueSnapshotFingerprint,
   hasLocalAccountQueueChanges,
+  isAccountQueueAddBatchConfirmed,
+  isCurrentPlaybackNavigationSnapshot,
+  isQueueTrackPlayable,
   isCurrentAccountQueuePlayRequest,
   preserveShuffleTrackIds,
   remapPlaybackHistory,
   removeQueuedTrackIds,
   selectUpcomingQueueItem,
   selectUpcomingQueueItemById,
-  shouldApplyAccountQueueSnapshot
+  shouldApplyAccountQueueSnapshot,
+  shouldRestoreSavedPlayback
 } from '../src/playbackQueue.js';
 import {
   createPlaybackTransferSingleFlight,
@@ -42,6 +47,30 @@ test('selectUpcomingQueueItem stages the selected track without mutating its que
   assert.deepEqual(queue, ['first', 'selected', 'later']);
 });
 
+test('playback navigation rollback is rejected after another track load supersedes it', () => {
+  const snapshot = { loadSequence: 4 };
+
+  assert.equal(isCurrentPlaybackNavigationSnapshot(snapshot, snapshot, 4), true);
+  assert.equal(isCurrentPlaybackNavigationSnapshot(snapshot, snapshot, 5), false);
+  assert.equal(isCurrentPlaybackNavigationSnapshot(snapshot, { loadSequence: 4 }, 4), false);
+});
+
+test('saved playback restoration cannot overwrite a track selected during startup', () => {
+  assert.equal(shouldRestoreSavedPlayback({
+    currentLoadSequence: 4,
+    expectedLoadSequence: 4
+  }), true);
+  assert.equal(shouldRestoreSavedPlayback({
+    currentTrackId: 'selected-track',
+    currentLoadSequence: 4,
+    expectedLoadSequence: 4
+  }), false);
+  assert.equal(shouldRestoreSavedPlayback({
+    currentLoadSequence: 5,
+    expectedLoadSequence: 4
+  }), false);
+});
+
 test('selectUpcomingQueueItem rejects invalid indexes', () => {
   assert.equal(selectUpcomingQueueItem(['track'], -1), null);
   assert.equal(selectUpcomingQueueItem(['track'], 1), null);
@@ -52,6 +81,13 @@ test('manual queue clicks reset scroll while other updates preserve it', () => {
   assert.equal(getQueueScrollTop({ manualClick: true, previousScrollTop: 640 }), 0);
   assert.equal(getQueueScrollTop({ manualClick: false, previousScrollTop: 640 }), 640);
   assert.equal(getQueueScrollTop({ manualClick: false, previousScrollTop: -20 }), 0);
+});
+
+test('queue source selection retains skipped tracks in playback order', () => {
+  assert.deepEqual(getSkippedQueueIndices([1, 2, 3], 3), [1, 2]);
+  assert.deepEqual(getSkippedQueueIndices([1, 2, 3], 1), []);
+  assert.deepEqual(getSkippedQueueIndices([1, 2, 3], 4), []);
+  assert.deepEqual(getSkippedQueueIndices(null, 3), []);
 });
 
 test('queue playback accepts an older revision only while the selected song remains queued', () => {
@@ -125,6 +161,64 @@ test('remote queue batches append together and enforce the total limit', () => {
     ...queue,
     songIds: Array(4999).fill('song')
   }, ['one', 'two']), null);
+});
+
+test('remote queue add retries are confirmed only by a newer snapshot containing the exact appended batch', () => {
+  const batch = {
+    sent: true,
+    baseRevision: 4,
+    songIds: ['new-a', 'new-b']
+  };
+
+  assert.equal(isAccountQueueAddBatchConfirmed({
+    revision: 5,
+    songIds: ['old', 'new-a', 'new-b']
+  }, batch), true);
+  assert.equal(isAccountQueueAddBatchConfirmed({
+    revision: 4,
+    songIds: ['old', 'new-a', 'new-b']
+  }, batch), false);
+  assert.equal(isAccountQueueAddBatchConfirmed({
+    revision: 5,
+    songIds: ['old', 'new-b', 'new-a']
+  }, batch), false);
+  assert.equal(isAccountQueueAddBatchConfirmed({
+    revision: 5,
+    songIds: ['old', 'new-a', 'new-b']
+  }, { ...batch, sent: false }), false);
+});
+
+test('queue track availability requires cached audio while offline', () => {
+  assert.equal(isQueueTrackPlayable({
+    hasSource: true,
+    hasOfflineAudio: false,
+    offlineOnly: false,
+    online: true
+  }), true);
+  assert.equal(isQueueTrackPlayable({
+    hasSource: false,
+    hasOfflineAudio: true,
+    offlineOnly: false,
+    online: true
+  }), true);
+  assert.equal(isQueueTrackPlayable({
+    hasSource: true,
+    hasOfflineAudio: false,
+    offlineOnly: true,
+    online: true
+  }), false);
+  assert.equal(isQueueTrackPlayable({
+    hasSource: true,
+    hasOfflineAudio: false,
+    offlineOnly: false,
+    online: false
+  }), false);
+  assert.equal(isQueueTrackPlayable({
+    hasSource: false,
+    hasOfflineAudio: true,
+    offlineOnly: false,
+    online: false
+  }), true);
 });
 
 test('takeover consumes only the selected account-queue item and earlier items', () => {

@@ -263,6 +263,26 @@ function getLocalMp3Directory() {
     return path.join(app.getPath('userData'), 'MP3');
 }
 
+function publishYoutubeDownloadProgress(update) {
+    if (
+        !update
+        || typeof update.requestId !== 'string'
+        || !/^[a-zA-Z0-9_-]{1,100}$/.test(update.requestId)
+        || !['download', 'processing', 'uploading'].includes(update.phase)
+        || !Number.isFinite(update.percent)
+    ) return;
+    const progress = {
+        requestId: update.requestId,
+        phase: update.phase,
+        percent: Math.min(100, Math.max(0, update.percent))
+    };
+    BrowserWindow.getAllWindows().forEach(window => {
+        if (!window.webContents.isDestroyed()) {
+            window.webContents.send('amgc:youtube-download-progress', progress);
+        }
+    });
+}
+
 function getYoutubeCookiesFile() {
     const configurationDirectory = app.isPackaged ? app.getPath('userData') : app.getAppPath();
     const configuration = readApplicationConfiguration();
@@ -325,11 +345,24 @@ function startLocalDownloader() {
 
         downloaderProcess.stdout.on('data', chunk => {
             stdoutBuffer += chunk.toString();
-            const readyMatch = stdoutBuffer.match(/amgc_DESKTOP_DOWNLOADER_READY:(\d+)/);
-            if (!readyMatch || settled) return;
-            settled = true;
-            clearTimeout(timeout);
-            resolve(`http://127.0.0.1:${readyMatch[1]}`);
+            const lines = stdoutBuffer.split(/\r\n|\n|\r/);
+            stdoutBuffer = lines.pop() || '';
+            lines.forEach(line => {
+                if (line.startsWith('AMGC_DESKTOP_YT_PROGRESS:')) {
+                    try {
+                        publishYoutubeDownloadProgress(JSON.parse(
+                            line.slice('AMGC_DESKTOP_YT_PROGRESS:'.length)
+                        ));
+                    } catch (error) {
+                        console.error('El descargador local emitió un progreso de descarga no válido.', error);
+                    }
+                }
+                const readyMatch = line.match(/amgc_DESKTOP_DOWNLOADER_READY:(\d+)/);
+                if (!readyMatch || settled) return;
+                settled = true;
+                clearTimeout(timeout);
+                resolve(`http://127.0.0.1:${readyMatch[1]}`);
+            });
         });
 
         downloaderProcess.stderr.on('data', chunk => {
@@ -740,8 +773,17 @@ function startDiscordRpc() {
     }
 }
 
-ipcMain.handle('amgc:download-youtube', async (event, ytLink, fileName, saveLocally = false) => {
+ipcMain.handle('amgc:download-youtube', async (
+    event,
+    ytLink,
+    fileName,
+    saveLocally = false,
+    progressId = ''
+) => {
     if (!isTrustedSender(event)) throw new Error('Origen no autorizado para usar el descargador local.');
+    if (progressId && !/^[a-zA-Z0-9_-]{1,100}$/.test(progressId)) {
+        throw new Error('El identificador de progreso no es válido.');
+    }
     let url;
     try {
         url = new URL(String(ytLink || ''));
@@ -760,7 +802,12 @@ ipcMain.handle('amgc:download-youtube', async (event, ytLink, fileName, saveLoca
             'Content-Type': 'application/json',
             'X-Desktop-Download-Key': desktopDownloadKey
         },
-        body: JSON.stringify({ ytLink: url.href, fileName, saveLocally })
+        body: JSON.stringify({
+            ytLink: url.href,
+            fileName,
+            saveLocally,
+            ...(progressId ? { progressId } : {})
+        })
     });
     if (!response.ok) {
         const result = await response.json().catch(() => null);
@@ -791,6 +838,13 @@ ipcMain.handle('amgc:download-youtube', async (event, ytLink, fileName, saveLoca
     if (audio.length !== contentLength) {
         throw new Error('La descarga local de audio llegó incompleta.');
     }
+    if (progressId) {
+        publishYoutubeDownloadProgress({
+            requestId: progressId,
+            phase: 'uploading',
+            percent: 100
+        });
+    }
     return {
         title,
         bytes: new Uint8Array(audio)
@@ -802,10 +856,14 @@ ipcMain.handle('amgc:upload-youtube-song', async (event, {
     accessToken,
     ytLink,
     fileName,
+    progressId,
     fields,
     cover
 } = {}) => {
     if (!isTrustedSender(event)) throw new Error('Origen no autorizado para subir audio de YouTube.');
+    if (progressId && !/^[a-zA-Z0-9_-]{1,100}$/.test(progressId)) {
+        throw new Error('El identificador de progreso no es válido.');
+    }
     let targetUrl;
     let youtubeUrl;
     try {
@@ -870,7 +928,12 @@ ipcMain.handle('amgc:upload-youtube-song', async (event, {
             'Content-Type': 'application/json',
             'X-Desktop-Download-Key': desktopDownloadKey
         },
-        body: JSON.stringify({ ytLink: youtubeUrl.href, fileName, saveLocally: false })
+        body: JSON.stringify({
+            ytLink: youtubeUrl.href,
+            fileName,
+            saveLocally: false,
+            ...(progressId ? { progressId } : {})
+        })
     });
     if (!downloadResponse.ok) {
         const result = await downloadResponse.json().catch(() => null);
@@ -927,6 +990,13 @@ ipcMain.handle('amgc:upload-youtube-song', async (event, {
             );
         }
 
+        if (progressId) {
+            publishYoutubeDownloadProgress({
+                requestId: progressId,
+                phase: 'uploading',
+                percent: 100
+            });
+        }
         const controller = new AbortController();
         const uploadTimeout = setTimeout(() => controller.abort(), 120000);
         try {
