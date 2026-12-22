@@ -61,8 +61,10 @@ try {
     $logPath = Join-Path $userDataDirectory 'update-helper.log'
     $exePath = Join-Path $installDirectory 'AMGC.exe'
     $appArchivePath = Join-Path $installDirectory 'resources\app.asar'
+    $unpackedAppPath = Join-Path $installDirectory 'resources\app'
 
-    if ((-not $installDirectory) -or ($installDirectory -eq [IO.Path]::GetPathRoot($installDirectory).TrimEnd('\')) -or (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) -or (-not (Test-Path -LiteralPath $appArchivePath -PathType Leaf)) -or (-not (Test-Path -LiteralPath $archivePath -PathType Leaf))) {
+    $hasInstalledApp = (Test-Path -LiteralPath $appArchivePath -PathType Leaf) -or (Test-Path -LiteralPath $unpackedAppPath -PathType Container)
+    if ((-not $installDirectory) -or ($installDirectory -eq [IO.Path]::GetPathRoot($installDirectory).TrimEnd('\')) -or (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) -or (-not $hasInstalledApp) -or (-not (Test-Path -LiteralPath $archivePath -PathType Leaf))) {
         throw 'La ubicación de instalación o el paquete descargado no es válido.'
     }
     if ($archivePath.StartsWith("$installDirectory\", [StringComparison]::OrdinalIgnoreCase)) {

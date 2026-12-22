@@ -8,6 +8,7 @@ import {
     compareStableVersions,
     createDesktopUpdater,
     getManifestSigningPayload,
+    resolveInstallDirectory,
     validateUpdateManifest
 } from '../electron/desktop-updater.js';
 
@@ -68,6 +69,22 @@ test('does not offer an equal or older version', () => {
         publicKey,
         currentVersion: '3.1.4'
     }), null);
+});
+
+test('accepts installed Electron apps with an unpacked resources/app directory', async () => {
+    const installDirectory = await mkdtemp(path.join(tmpdir(), 'amgc-install-layout-'));
+    const resourcesDirectory = path.join(installDirectory, 'resources');
+    await mkdir(path.join(resourcesDirectory, 'app'), { recursive: true });
+    const executablePath = path.join(installDirectory, 'AMGC.exe');
+    await writeFile(executablePath, '');
+
+    try {
+        assert.equal(await resolveInstallDirectory({
+            getPath: () => executablePath
+        }), installDirectory);
+    } finally {
+        await rm(installDirectory, { recursive: true, force: true });
+    }
 });
 
 test('reports missing R2 configuration instead of silently disabling updates', async () => {

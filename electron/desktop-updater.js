@@ -171,7 +171,7 @@ async function readUpdateManifest(response) {
     return JSON.parse(Buffer.concat(chunks).toString('utf8'));
 }
 
-async function resolveInstallDirectory(app) {
+export async function resolveInstallDirectory(app) {
     const executablePath = await realpath(app.getPath('exe'));
     if (path.basename(executablePath).toLowerCase() !== 'amgc.exe') {
         throw new Error('No se reconoce la ubicación del ejecutable de AMGC.');
@@ -182,7 +182,23 @@ async function resolveInstallDirectory(app) {
         throw new Error('La ubicación de instalación de AMGC no es segura para actualizar.');
     }
     const appArchive = path.join(installDirectory, 'resources', 'app.asar');
-    if (!(await stat(appArchive)).isFile()) {
+    const unpackedApp = path.join(installDirectory, 'resources', 'app');
+    let hasAppArchive = false;
+    let hasUnpackedApp = false;
+    for (const [appPath, isValid] of [
+        [appArchive, stats => stats.isFile()],
+        [unpackedApp, stats => stats.isDirectory()]
+    ]) {
+        try {
+            if (isValid(await stat(appPath))) {
+                if (appPath === appArchive) hasAppArchive = true;
+                else hasUnpackedApp = true;
+            }
+        } catch (error) {
+            if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+        }
+    }
+    if (!hasAppArchive && !hasUnpackedApp) {
         throw new Error('No se encontró el paquete instalado de AMGC.');
     }
     return installDirectory;
