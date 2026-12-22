@@ -62,6 +62,27 @@ export function resolveAccountQueueSnapshot({
   };
 }
 
+export function normalizeSharedQueueJoinSnapshot(snapshot = {}, fallbackRevision = 0) {
+  const revision = Number.isSafeInteger(snapshot?.revision)
+    && snapshot.revision >= 0
+    ? snapshot.revision
+    : (Number.isSafeInteger(fallbackRevision) && fallbackRevision >= 0 ? fallbackRevision : 0);
+
+  return {
+    revision,
+    jamActive: snapshot?.jamActive === true,
+    songIds: Array.isArray(snapshot?.songIds)
+      ? snapshot.songIds.map(songId => String(songId || '')).filter(Boolean)
+      : [],
+    upcomingSongIds: Array.isArray(snapshot?.upcomingSongIds)
+      ? snapshot.upcomingSongIds.map(songId => String(songId || '')).filter(Boolean)
+      : [],
+    queueName: typeof snapshot?.queueName === 'string' && snapshot.queueName.trim()
+      ? snapshot.queueName.trim()
+      : 'GENERAL'
+  };
+}
+
 export function getAccountQueueSnapshotFingerprint({
   songIds = [],
   sourceSongIds = [],

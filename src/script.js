@@ -26,6 +26,7 @@ import {
     hasLocalAccountQueueChanges,
     isQueueTrackPlayable,
     isCurrentAccountQueuePlayRequest,
+    normalizeSharedQueueJoinSnapshot,
     preserveShuffleTrackIds,
     removeQueuedTrackIds,
     remapPlaybackHistory,
@@ -5217,6 +5218,10 @@ export function initMusicPlayer() {
                 : 'GENERAL';
             if (sharedQueueRole === 'host') return;
             if (sharedQueueRole !== 'follower') return;
+            if (sharedQueueJamActive) {
+                applyJamQueue(sharedQueueIds, { hostCommand: false });
+                applyJamUpcomingQueue(sharedQueueUpcomingIds, { hostCommand: false });
+            }
             if (sharedQueueJamQueuedUpcomingIds && !sharedQueueJamUpdateInFlight) {
                 const queuedSongIds = sharedQueueJamQueuedUpcomingIds;
                 sharedQueueJamQueuedUpcomingIds = null;
@@ -5297,6 +5302,9 @@ export function initMusicPlayer() {
                     hostCommand: sharedQueueRole === 'host'
                 });
                 if (!applied || !upcomingApplied) {
+                    closeJamRequestNotification(requestId);
+                    renderJamControls();
+                    updateListeningTogetherControls();
                     showToast('No se pudo preparar la cola de la Jam; revisa que las canciones estén cargadas.', true);
                     return;
                 }
@@ -9426,38 +9434,52 @@ export function initMusicPlayer() {
             }
             sharedQueueSessionId = response.sessionId;
             sharedQueueRole = 'follower';
-            sharedQueueSnapshotRevision = 0;
-            sharedQueueIds = [];
-            sharedQueueUpcomingIds = [];
-            sharedQueueHostQueueName = typeof response.queueName === 'string' && response.queueName.trim()
-                ? response.queueName.trim()
-                : 'GENERAL';
+            const joinSnapshot = normalizeSharedQueueJoinSnapshot(response);
+            sharedQueueSnapshotRevision = joinSnapshot.revision;
+            sharedQueueIds = joinSnapshot.songIds;
+            sharedQueueUpcomingIds = joinSnapshot.upcomingSongIds;
+            sharedQueueHostQueueName = joinSnapshot.queueName;
+            sharedQueueJamActive = joinSnapshot.jamActive;
             lastSharedQueueSnapshot = null;
             lastSharedQueueSnapshotSourceIds = null;
             lastSharedQueueSnapshotUpcomingIds = null;
             lastSharedQueueSnapshotQueueName = '';
             lastSharedQueueSnapshotTrackId = '';
             clearSharedQueueSnapshotRetry();
-            sharedQueueJamActive = false;
             sharedQueueJamRequestPending = false;
             sharedQueueJamRequestId = null;
             sharedQueueJamUpdateInFlight = false;
             sharedQueueJamPendingUpcomingIds = null;
             sharedQueueJamQueuedUpcomingIds = null;
+            if (sharedQueueJamActive) {
+                applyJamQueue(sharedQueueIds, { hostCommand: false });
+                applyJamUpcomingQueue(sharedQueueUpcomingIds, { hostCommand: false });
+            }
             socket.timeout(15000).emit('listenTogetherQueueSnapshotRequest', {
                 sessionId: sharedQueueSessionId
             }, (snapshotTimeoutError, snapshotResponse) => {
                 if (
-                    snapshotResponse?.success
-                    || String(response.sessionId) !== String(sharedQueueSessionId)
+                    String(response.sessionId) !== String(sharedQueueSessionId)
                     || sharedQueueRole !== 'follower'
                     || sharedQueueSnapshotRevision >= 1
                 ) return;
+                if (snapshotResponse?.success) return;
                 const message = snapshotResponse?.error || (snapshotTimeoutError
                         ? 'La cola compartida tardó demasiado en responder.'
                         : 'No se pudo cargar la cola compartida.');
-                leaveListenTogetherQueue();
                 showToast(message, true);
+                window.setTimeout(() => {
+                    if (
+                        String(response.sessionId) === String(sharedQueueSessionId)
+                        && sharedQueueRole === 'follower'
+                        && socket.connected
+                        && sharedQueueSnapshotRevision < 1
+                    ) {
+                        socket.timeout(15000).emit('listenTogetherQueueSnapshotRequest', {
+                            sessionId: sharedQueueSessionId
+                        }, () => {});
+                    }
+                }, 5000);
             });
             renderQueue();
         });

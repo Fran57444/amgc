@@ -15,6 +15,7 @@ import {
   isCurrentPlaybackNavigationSnapshot,
   isQueueTrackPlayable,
   isCurrentAccountQueuePlayRequest,
+  normalizeSharedQueueJoinSnapshot,
   preserveShuffleTrackIds,
   remapPlaybackHistory,
   removeQueuedTrackIds,
@@ -97,6 +98,33 @@ test('account queue snapshots resolve the same current, source, and upcoming tra
     songIds: ['missing'],
     sourceSongIds: ['source']
   }), null);
+});
+
+test('shared queue join snapshots are normalized before the host snapshot arrives', () => {
+  assert.deepEqual(normalizeSharedQueueJoinSnapshot({
+    revision: 3,
+    jamActive: true,
+    songIds: ['source-a', null],
+    upcomingSongIds: ['upcoming-a'],
+    queueName: ' Rock '
+  }), {
+    revision: 3,
+    jamActive: true,
+    songIds: ['source-a'],
+    upcomingSongIds: ['upcoming-a'],
+    queueName: 'Rock'
+  });
+  assert.deepEqual(normalizeSharedQueueJoinSnapshot({
+    revision: -1,
+    songIds: 'invalid',
+    upcomingSongIds: null
+  }, 2), {
+    revision: 2,
+    jamActive: false,
+    songIds: [],
+    upcomingSongIds: [],
+    queueName: 'GENERAL'
+  });
 });
 
 test('manual queue clicks reset scroll while other updates preserve it', () => {
