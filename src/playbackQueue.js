@@ -37,6 +37,31 @@ export function hasLocalAccountQueueChanges(localSongIds, snapshotSongIds, hasCa
     || localSongIds.some((songId, index) => String(songId) !== String(snapshotSongIds[index]));
 }
 
+export function resolveAccountQueueSnapshot({
+  currentTrack,
+  tracks = [],
+  songIds = [],
+  sourceSongIds = []
+} = {}) {
+  if (
+    !currentTrack
+    || !Array.isArray(tracks)
+    || !Array.isArray(songIds)
+    || !Array.isArray(sourceSongIds)
+  ) return null;
+  const tracksById = new Map(tracks.map(track => [
+    String(track?._id || track?.id || ''),
+    track
+  ]));
+  const upcomingTracks = songIds.map(songId => tracksById.get(String(songId)));
+  const sourceTracks = sourceSongIds.map(songId => tracksById.get(String(songId)));
+  if (upcomingTracks.some(track => !track) || sourceTracks.some(track => !track)) return null;
+  return {
+    upcomingTracks,
+    sourceQueue: [currentTrack, ...sourceTracks]
+  };
+}
+
 export function getAccountQueueSnapshotFingerprint({
   songIds = [],
   sourceSongIds = [],

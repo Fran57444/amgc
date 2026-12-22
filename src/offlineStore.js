@@ -198,7 +198,7 @@ export async function getOfflineMediaIndex() {
     });
 }
 
-export async function getOfflineAudioSongIds(isCurrentSource = null) {
+export async function getOfflineAudioSongIds(isCurrentSource = null, onCachedRecord = null) {
     const database = await openDatabase();
     return new Promise((resolve, reject) => {
         const transaction = database.transaction('media', 'readonly');
@@ -219,6 +219,7 @@ export async function getOfflineAudioSongIds(isCurrentSource = null) {
                     && (!isCurrentSource || isCurrentSource(match[1], record.sourceUrl || ''))
                 ) {
                     songIds.add(match[1]);
+                    onCachedRecord?.(match[1], record);
                 }
                 cursor.continue();
             } catch (error) {

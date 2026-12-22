@@ -1,7 +1,7 @@
 {
   "name": "amiraclegrowingconstantly",
   "private": true,
-  "version": "3.1.4",
+  "version": "3.1.5",
   "type": "module",
   "main": "electron/main.js",
   "scripts": {
@@ -11,7 +11,8 @@
     "desktop": "electron .",
     "desktop:dev": "concurrently -k \"vite --host 127.0.0.1\" \"wait-on http://127.0.0.1:5163 && electron . --dev\"",
     "desktop:build": "vite build --mode desktop && electron-builder --win nsis",
-    "desktop:publish": "vite build --mode desktop && electron-builder --win nsis --publish always",
+    "desktop:publish-r2": "node scripts/write-desktop-update-config.js && vite build --mode desktop && electron-builder --win nsis zip --publish never && node scripts/create-desktop-update-manifest.js",
+    "desktop:update-key": "node scripts/generate-desktop-update-key.js",
     "mobile:build": "vite build mobile --config vite.config.js",
     "android:add": "cap add android",
     "android:sync": "npm run mobile:build && cap sync android",
@@ -24,6 +25,7 @@
     "build": "vite build",
     "lint": "oxlint",
     "test:playback": "node --test tests/playbackQueue.test.js",
+    "test:updater": "node --test tests/desktopUpdater.test.js",
     "preview": "vite preview"
   },
   "build": {
@@ -56,12 +58,6 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true
-    },
-    "publish": {
-      "provider": "github",
-      "owner": "Fran57444",
-      "repo": "amgc",
-      "releaseType": "release"
     }
   },
   "dependencies": {
@@ -74,7 +70,6 @@
     "cors": "^2.8.6",
     "discord-rpc": "^4.0.1",
     "dotenv": "^17.4.2",
-    "electron-updater": "^6.8.9",
     "express": "^5.2.1",
     "ffmpeg-static": "^5.3.0",
     "googleapis": "^181.0.0",

@@ -1283,6 +1283,114 @@ async function runAccountQueueMutation(userId, operation) {
   }
 }
 
+function syncListenTogetherJamQueue(userId, queue) {
+  const sessionId = listenTogetherQueueSessionByUser.get(String(userId));
+  const session = sessionId ? listenTogetherQueueSessions.get(sessionId) : null;
+  if (!session || session.hostId !== String(userId) || !session.jamActive) return;
+  const sourceSongIds = Array.isArray(queue.sourceSongIds) ? queue.sourceSongIds.map(String) : [];
+  const upcomingSongIds = Array.isArray(queue.songIds) ? queue.songIds.map(String) : [];
+  const queueName = typeof queue.queueName === 'string' && queue.queueName.trim()
+    ? queue.queueName.trim()
+    : 'GENERAL';
+  if (
+    session.songIds.join(',') === sourceSongIds.join(',')
+    && session.upcomingSongIds.join(',') === upcomingSongIds.join(',')
+    && session.queueName === queueName
+  ) return;
+  session.songIds = sourceSongIds;
+  session.upcomingSongIds = upcomingSongIds;
+  session.queueName = queueName;
+  session.queueRevision += 1;
+  realtimeIo?.to(session.room).emit('listenTogetherQueueSnapshot', {
+    sessionId: session.sessionId,
+    revision: session.queueRevision,
+    songIds: [...session.songIds],
+    upcomingSongIds: [...session.upcomingSongIds],
+    queueName: session.queueName
+  });
+}
+
+async function persistListenTogetherJamQueue(session) {
+  if (!session?.jamActive) return { success: true };
+  const userId = String(session.hostId);
+  return runAccountQueueMutation(userId, async () => {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const currentUser = await User.findById(userId)
+        .select('accountQueue accountQueueSourceSongIds accountQueueName accountQueueRevision')
+        .lean();
+      if (!currentUser) {
+        return { success: false, error: 'No se encontró la cuenta anfitriona de la Jam.' };
+      }
+      const songIds = [...session.upcomingSongIds].map(String);
+      const sourceSongIds = [...session.songIds].map(String);
+      const queueName = session.queueName || 'GENERAL';
+      const currentRevision = Math.max(0, Number(currentUser.accountQueueRevision) || 0);
+      const currentSongIds = Array.isArray(currentUser.accountQueue)
+        ? currentUser.accountQueue.map(String)
+        : [];
+      const currentSourceSongIds = Array.isArray(currentUser.accountQueueSourceSongIds)
+        ? currentUser.accountQueueSourceSongIds.map(String)
+        : [];
+      const currentQueueName = typeof currentUser.accountQueueName === 'string'
+        && currentUser.accountQueueName.trim()
+        ? currentUser.accountQueueName.trim()
+        : 'GENERAL';
+      if (
+        currentSongIds.join(',') === songIds.join(',')
+        && currentSourceSongIds.join(',') === sourceSongIds.join(',')
+        && currentQueueName === queueName
+      ) {
+        const snapshot = {
+          revision: currentRevision,
+          songIds: currentSongIds,
+          sourceSongIds: currentSourceSongIds,
+          queueName: currentQueueName
+        };
+        accountQueueByUser.set(userId, snapshot);
+        return { success: true, revision: currentRevision, unchanged: true };
+      }
+      const revisionFilter = currentRevision === 0
+        ? {
+          $or: [
+            { accountQueueRevision: 0 },
+            { accountQueueRevision: { $exists: false } }
+          ]
+        }
+        : { accountQueueRevision: currentRevision };
+      const savedUser = await User.findOneAndUpdate(
+        { _id: userId, ...revisionFilter },
+        {
+          $set: {
+            accountQueue: songIds,
+            accountQueueSourceSongIds: sourceSongIds,
+            accountQueueName: queueName,
+            accountQueueRevision: currentRevision + 1
+          }
+        },
+        { returnDocument: 'after' }
+      )
+        .select('accountQueue accountQueueSourceSongIds accountQueueName accountQueueRevision')
+        .lean();
+      if (!savedUser) continue;
+      const snapshot = {
+        revision: Math.max(0, Number(savedUser.accountQueueRevision) || 0),
+        songIds: Array.isArray(savedUser.accountQueue) ? savedUser.accountQueue.map(String) : [],
+        sourceSongIds: Array.isArray(savedUser.accountQueueSourceSongIds)
+          ? savedUser.accountQueueSourceSongIds.map(String)
+          : [],
+        queueName: typeof savedUser.accountQueueName === 'string' && savedUser.accountQueueName.trim()
+          ? savedUser.accountQueueName.trim()
+          : 'GENERAL'
+      };
+      accountQueueByUser.set(userId, snapshot);
+      realtimeIo?.to(`user:${userId}`).emit('accountQueueSnapshot', snapshot);
+      syncListenTogetherJamQueue(userId, snapshot);
+      return { success: true, revision: snapshot.revision };
+    }
+    return { success: false, error: 'La cola de la cuenta cambió durante la Jam; vuelve a sincronizarla.' };
+  });
+}
+
 function inferPlaybackDeviceName(userAgent, deviceType) {
   const agent = typeof userAgent === 'string' ? userAgent : '';
   const androidModel = agent.match(/Android\s+[^;]+;\s*([^;)]+)/i)?.[1]
@@ -1679,12 +1787,14 @@ async function downloadWithYtDlp(ytLink, onProgress = () => {}) {
       output: temporaryInput,
       format: 'bestaudio[abr<=128]/bestaudio[ext=m4a]/bestaudio/best',
       concurrentFragments: 8,
-      httpChunkSize: '10M',
+      httpChunkSize: '1M',
       noPlaylist: true,
       noWarnings: true,
       noColor: true,
+      ignoreConfig: true,
+      progress: true,
       newline: true,
-      progressTemplate: 'download:AMGC_YTDLP_PROGRESS:%(progress._percent_str)s',
+      progressTemplate: 'download:AMGC_YTDLP_PROGRESS:%(progress._percent_str)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s',
       noCheckCertificates: true,
       print: 'after_move:%(title)s',
       addHeader: 'referer:https://www.youtube.com/'
@@ -1696,11 +1806,17 @@ async function downloadWithYtDlp(ytLink, onProgress = () => {}) {
 
     const subprocess = youtubedl.exec(ytLink, ytDlpOptions);
     let lastPercent = -1;
+    let lastDownloadedBytes = -1;
     const reportProgressLine = line => {
-      const percent = parseYtDlpDownloadProgress(line);
-      if (percent === null || percent <= lastPercent) return;
-      lastPercent = percent;
-      onProgress({ phase: 'download', percent });
+      const progress = parseYtDlpDownloadProgress(line);
+      if (!progress) return;
+      const hasNewByteCount = progress.downloadedBytes !== null
+        && progress.downloadedBytes > lastDownloadedBytes;
+      const hasNewPercent = progress.percent !== null && progress.percent > lastPercent;
+      if (!hasNewByteCount && !hasNewPercent) return;
+      if (progress.downloadedBytes !== null) lastDownloadedBytes = progress.downloadedBytes;
+      if (progress.percent !== null) lastPercent = Math.max(lastPercent, progress.percent);
+      onProgress({ phase: 'download', ...progress });
     };
     const createProgressStreamObserver = stream => {
       let buffer = '';
@@ -1731,7 +1847,9 @@ async function downloadWithYtDlp(ytLink, onProgress = () => {}) {
     const title = String(output || 'audio').trim().split(/\r?\n/).pop() || 'audio';
 
     onProgress({ phase: 'processing', percent: 100 });
-    return { title, buffer: await convertAudioToMp3(inputBuffer), inputFilePath };
+    const buffer = await convertAudioToMp3(inputBuffer);
+    onProgress({ phase: 'processing', percent: 100, audioSizeBytes: buffer.length });
+    return { title, buffer, inputFilePath };
   } finally {
     const temporaryFiles = await fs.promises.readdir(temporaryDirectory).catch(() => []);
     await Promise.all(
@@ -1761,14 +1879,18 @@ async function downloadYoutubeAudio(ytLink, onProgress = () => {}) {
         if (totalBytes > 0) {
           onProgress({
             phase: 'download',
-            percent: Math.min(100, (downloadedBytes / totalBytes) * 100)
+            percent: Math.min(100, (downloadedBytes / totalBytes) * 100),
+            downloadedBytes,
+            totalBytes
           });
         }
       });
       audioStream.once('end', () => onProgress({ phase: 'processing', percent: 100 }));
+      const buffer = await convertAudioStreamToMp3(audioStream);
+      onProgress({ phase: 'processing', percent: 100, audioSizeBytes: buffer.length });
       return {
         title: info.videoDetails.title || 'audio',
-        buffer: await convertAudioStreamToMp3(audioStream)
+        buffer
       };
     } catch (fallbackError) {
       const message = fallbackError?.message || 'El enlace no pudo ser procesado por YouTube.';
@@ -1840,7 +1962,12 @@ app.post('/desktop/yt-download', async (req, res) => {
       fileName,
       process.env.amgc_DESKTOP_DOWNLOAD_DIRECTORY
     );
-    res.json({ title, fileName: localFile.fileName, path: localFile.filePath });
+    res.json({
+      title,
+      fileName: localFile.fileName,
+      path: localFile.filePath,
+      audioSizeBytes: buffer.length
+    });
   } catch (error) {
     res.status(error.statusCode || 500).json({ error: error.message });
   }
@@ -5645,7 +5772,7 @@ if (isMainModule) {
       const { action, deviceId, position, songId } = payload && typeof payload === 'object' && !Array.isArray(payload)
         ? payload
         : {};
-      const allowedActions = new Set(['toggle', 'next', 'previous', 'seek', 'shuffle', 'repeat-one', 'playTrack']);
+      const allowedActions = new Set(['toggle', 'play', 'pause', 'next', 'previous', 'seek', 'shuffle', 'repeat-one', 'playTrack']);
       if (
         !allowedActions.has(action)
         || typeof deviceId !== 'string'
@@ -5835,6 +5962,7 @@ if (isMainModule) {
         }
         accountQueueByUser.set(authenticatedUserId, queue);
         io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', queue);
+        syncListenTogetherJamQueue(authenticatedUserId, queue);
         acknowledge({ success: true, revision: queue.revision });
       } catch (error) {
         console.error('No se pudo validar la cola de la cuenta.', error);
@@ -5922,6 +6050,7 @@ if (isMainModule) {
             return { success: false, error: 'No se pudo sincronizar la cola de la cuenta.' };
           }
           accountQueueByUser.set(authenticatedUserId, nextQueue);
+          syncListenTogetherJamQueue(authenticatedUserId, nextQueue);
           socket.to(`user:${authenticatedUserId}`).emit('accountQueueAdvanced', {
             revision: nextQueue.revision,
             count,
@@ -6035,6 +6164,7 @@ if (isMainModule) {
             };
             accountQueueByUser.set(authenticatedUserId, queue);
             io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', queue);
+            syncListenTogetherJamQueue(authenticatedUserId, queue);
             return { success: true, revision: queue.revision, snapshot: queue };
           }
           const latestQueue = await getFreshAccountQueueSnapshot();
@@ -6180,6 +6310,7 @@ if (isMainModule) {
       };
       accountQueueByUser.set(authenticatedUserId, queue);
       io.to(`user:${authenticatedUserId}`).emit('accountQueueSnapshot', queue);
+      syncListenTogetherJamQueue(authenticatedUserId, queue);
       return { success: true, revision: queue.revision };
     };
 
@@ -6984,6 +7115,21 @@ if (isMainModule) {
         acknowledge({ success: false, error: 'No tienes permiso para consultar esta cola compartida.' });
         return;
       }
+      if (session.jamActive) {
+        if (session.jamQueueMutationInFlight) {
+          acknowledge({ success: false, error: 'La cola se está actualizando; inténtalo de nuevo.' });
+          return;
+        }
+        io.to(session.room).emit('listenTogetherQueueSnapshot', {
+          sessionId: session.sessionId,
+          revision: session.queueRevision,
+          songIds: [...session.songIds],
+          upcomingSongIds: [...session.upcomingSongIds],
+          queueName: session.queueName
+        });
+        acknowledge({ success: true, revision: session.queueRevision });
+        return;
+      }
       const hostSocket = io.sockets.sockets.get(session.hostSocketId);
       if (!hostSocket) {
         acknowledge({ success: false, error: 'El anfitrión se ha desconectado.' });
@@ -7048,7 +7194,7 @@ if (isMainModule) {
       acknowledge({ success: true, requestId });
     });
 
-    socket.on('listenTogetherJamResponse', ({ sessionId, requestId, accepted } = {}, acknowledge = () => {}) => {
+    socket.on('listenTogetherJamResponse', async ({ sessionId, requestId, accepted } = {}, acknowledge = () => {}) => {
       const session = listenTogetherQueueSessions.get(String(sessionId || ''));
       if (
         !session
@@ -7064,6 +7210,24 @@ if (isMainModule) {
       session.jamRequestTimer = null;
       session.jamRequestId = null;
       session.jamActive = accepted;
+      if (accepted) {
+        const persistedQueue = await persistListenTogetherJamQueue(session);
+        if (!persistedQueue.success) {
+          session.jamActive = false;
+          io.to(session.room).emit('listenTogetherJamState', {
+            sessionId: session.sessionId,
+            requestId: String(requestId),
+            active: false,
+            accepted: false,
+            songIds: [...session.songIds],
+            upcomingSongIds: [...session.upcomingSongIds],
+            revision: session.queueRevision,
+            queueName: session.queueName
+          });
+          acknowledge(persistedQueue);
+          return;
+        }
+      }
       io.to(session.room).emit('listenTogetherJamState', {
         sessionId: session.sessionId,
         requestId: String(requestId),
@@ -7137,7 +7301,7 @@ if (isMainModule) {
         hostSocket.timeout(7000).emit(
           'listenTogetherJamQueueReplaceCommand',
           { sessionId: session.sessionId, requestId, revision, songIds: normalizedSongIds },
-          (deliveryError, response) => {
+          async (deliveryError, response) => {
             if (
               listenTogetherQueueSessions.get(session.sessionId) !== session
               || !session.jamActive
@@ -7155,8 +7319,35 @@ if (isMainModule) {
               });
               return;
             }
-            session.queueRevision += 1;
+            const previousUpcomingSongIds = session.upcomingSongIds;
+            const previousRevision = session.queueRevision;
             session.upcomingSongIds = normalizedSongIds;
+            session.queueRevision += 1;
+            const committedRevision = session.queueRevision;
+            const persistedQueue = await persistListenTogetherJamQueue(session);
+            if (
+              !persistedQueue.success
+              || session.queueRevision !== committedRevision
+              || session.upcomingSongIds.join(',') !== normalizedSongIds.join(',')
+            ) {
+              if (session.queueRevision === committedRevision) {
+                session.upcomingSongIds = previousUpcomingSongIds;
+                session.queueRevision = previousRevision;
+              }
+              session.jamQueueMutationInFlight = false;
+              io.to(session.room).emit('listenTogetherQueueSnapshot', {
+                sessionId: session.sessionId,
+                revision: session.queueRevision,
+                songIds: [...session.songIds],
+                upcomingSongIds: [...session.upcomingSongIds],
+                queueName: session.queueName
+              });
+              acknowledge({
+                success: false,
+                error: persistedQueue.error || 'La cola compartida cambió durante la actualización.'
+              });
+              return;
+            }
             session.jamQueueMutationInFlight = false;
             io.to(session.room).emit('listenTogetherQueueSnapshot', {
               sessionId: session.sessionId,
@@ -7187,7 +7378,7 @@ if (isMainModule) {
     } = {}, acknowledge = () => {}) => {
       const session = listenTogetherQueueSessions.get(String(sessionId || ''));
       const supportedActions = new Set(['play', 'pause', 'next', 'previous', 'playTrack']);
-      const supportedQueueKinds = new Set(['source', 'upcoming']);
+      const supportedQueueKinds = new Set(['source', 'upcoming', 'catalog']);
       if (
         !session
         || session.followerId !== authenticatedUserId
@@ -7218,7 +7409,7 @@ if (isMainModule) {
       );
     });
 
-    socket.on('listenTogetherQueueAdvance', ({
+    socket.on('listenTogetherQueueAdvance', async ({
       sessionId,
       revision,
       sourceCount = 0,
@@ -7254,9 +7445,32 @@ if (isMainModule) {
         return;
       }
       session.jamQueueMutationInFlight = true;
+      const previousSongIds = session.songIds;
+      const previousUpcomingSongIds = session.upcomingSongIds;
+      const previousRevision = session.queueRevision;
       session.songIds = session.songIds.slice(sourceCount);
       session.upcomingSongIds = session.upcomingSongIds.slice(upcomingCount);
       session.queueRevision += 1;
+      const committedRevision = session.queueRevision;
+      if (session.jamActive) {
+        const persistedQueue = await persistListenTogetherJamQueue(session);
+        if (
+          !persistedQueue.success
+          || session.queueRevision !== committedRevision
+        ) {
+          if (session.queueRevision === committedRevision) {
+            session.songIds = previousSongIds;
+            session.upcomingSongIds = previousUpcomingSongIds;
+            session.queueRevision = previousRevision;
+          }
+          session.jamQueueMutationInFlight = false;
+          acknowledge({
+            success: false,
+            error: persistedQueue.error || 'La cola compartida cambió durante el avance.'
+          });
+          return;
+        }
+      }
       session.jamQueueMutationInFlight = false;
       const payload = {
         sessionId: session.sessionId,
@@ -7296,6 +7510,10 @@ if (isMainModule) {
       }
       session.jamQueueMutationInFlight = true;
       try {
+        const previousSongIds = session.songIds;
+        const previousUpcomingSongIds = session.upcomingSongIds;
+        const previousQueueName = session.queueName;
+        const previousRevision = session.queueRevision;
         const normalizedSongIds = songIds.map(id => String(id).toLowerCase());
         const normalizedUpcomingSongIds = upcomingSongIds.map(id => String(id).toLowerCase());
         const normalizedQueueName = typeof queueName === 'string' && queueName.trim()
@@ -7308,6 +7526,7 @@ if (isMainModule) {
           .lean()).map(song => String(song._id)));
         if (
           listenTogetherQueueSessions.get(session.sessionId) !== session
+          || session.queueRevision !== previousRevision
         ) {
           session.jamQueueMutationInFlight = false;
           acknowledge({ success: false, superseded: true, error: 'La sesión de cola ya terminó.' });
@@ -7321,8 +7540,32 @@ if (isMainModule) {
           acknowledge({ success: false, error: 'La cola compartida contiene canciones que ya no están disponibles.' });
           return;
         }
-        const queueRevision = session.queueRevision + 1;
-        session.queueRevision = queueRevision;
+        session.songIds = normalizedSongIds;
+        session.upcomingSongIds = normalizedUpcomingSongIds;
+        session.queueName = normalizedQueueName;
+        session.queueRevision += 1;
+        const queueRevision = session.queueRevision;
+        if (session.jamActive) {
+          const persistedQueue = await persistListenTogetherJamQueue(session);
+          if (
+            !persistedQueue.success
+            || session.queueRevision !== queueRevision
+          ) {
+            if (session.queueRevision === queueRevision) {
+              session.songIds = previousSongIds;
+              session.upcomingSongIds = previousUpcomingSongIds;
+              session.queueName = previousQueueName;
+              session.queueRevision = previousRevision;
+            }
+            session.jamQueueMutationInFlight = false;
+            acknowledge({
+              success: false,
+              error: persistedQueue.error || 'La cola compartida cambió durante la actualización.'
+            });
+            return;
+          }
+        }
+        session.jamQueueMutationInFlight = false;
         io.to(session.room).emit('listenTogetherQueueSnapshot', {
           sessionId: session.sessionId,
           revision: queueRevision,
@@ -7330,10 +7573,6 @@ if (isMainModule) {
           upcomingSongIds: normalizedUpcomingSongIds,
           queueName: normalizedQueueName
         });
-        session.songIds = normalizedSongIds;
-        session.upcomingSongIds = normalizedUpcomingSongIds;
-        session.queueName = normalizedQueueName;
-        session.jamQueueMutationInFlight = false;
         acknowledge({ success: true, revision: queueRevision });
       } catch (error) {
         session.jamQueueMutationInFlight = false;

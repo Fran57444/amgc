@@ -18,6 +18,7 @@ import {
   preserveShuffleTrackIds,
   remapPlaybackHistory,
   removeQueuedTrackIds,
+  resolveAccountQueueSnapshot,
   selectUpcomingQueueItem,
   selectUpcomingQueueItemById,
   shouldApplyAccountQueueSnapshot,
@@ -75,6 +76,27 @@ test('selectUpcomingQueueItem rejects invalid indexes', () => {
   assert.equal(selectUpcomingQueueItem(['track'], -1), null);
   assert.equal(selectUpcomingQueueItem(['track'], 1), null);
   assert.equal(selectUpcomingQueueItem([], 0), null);
+});
+
+test('account queue snapshots resolve the same current, source, and upcoming tracks atomically', () => {
+  const currentTrack = { _id: 'current' };
+  const tracks = [{ _id: 'source' }, { _id: 'upcoming' }];
+
+  assert.deepEqual(resolveAccountQueueSnapshot({
+    currentTrack,
+    tracks,
+    songIds: ['upcoming'],
+    sourceSongIds: ['source']
+  }), {
+    upcomingTracks: [tracks[1]],
+    sourceQueue: [currentTrack, tracks[0]]
+  });
+  assert.equal(resolveAccountQueueSnapshot({
+    currentTrack,
+    tracks,
+    songIds: ['missing'],
+    sourceSongIds: ['source']
+  }), null);
 });
 
 test('manual queue clicks reset scroll while other updates preserve it', () => {

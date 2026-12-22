@@ -1,0 +1,57 @@
+name: Publish desktop update to R2
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    environment: r2-production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm ci
+      - name: Build and sign update
+        run: npm run desktop:publish-r2
+        env:
+          AMGC_UPDATE_BASE_URL: ${{ vars.AMGC_UPDATE_BASE_URL }}
+          AMGC_UPDATE_PUBLIC_KEY: ${{ vars.AMGC_UPDATE_PUBLIC_KEY }}
+          AMGC_UPDATE_PRIVATE_KEY: ${{ secrets.AMGC_UPDATE_PRIVATE_KEY }}
+      - name: Install AWS CLI for the R2 S3 API
+        run: python -m pip install awscli
+      - name: Upload the immutable package, then publish the manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $upload = Get-Content -Raw dist-electron/r2-upload/upload.json | ConvertFrom-Json
+          $endpoint = "https://$env:CLOUDFLARE_ACCOUNT_ID.r2.cloudflarestorage.com"
+          $bucket = "s3://$env:CLOUDFLARE_R2_BUCKET"
+          aws s3 cp $upload.archivePath "$bucket/$($upload.archiveObjectKey)" --endpoint-url $endpoint --cache-control 'public, max-age=31536000, immutable'
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo subir el ZIP versionado a R2.' }
+          aws s3 cp $upload.manifestPath "$bucket/$($upload.manifestObjectKey)" --endpoint-url $endpoint --cache-control 'no-cache, max-age=0, must-revalidate' --content-type 'application/json'
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo publicar el manifiesto latest.json en R2.' }
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_R2_BUCKET: ${{ secrets.CLOUDFLARE_R2_BUCKET }}
+      - name: Retain the bootstrap installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: AMGC-bootstrap-installer
+          path: dist-electron/AMGC-Setup-*.exe
+          if-no-files-found: warn
+          retention-days: 30

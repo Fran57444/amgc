@@ -10,9 +10,8 @@ import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import dotenv from 'dotenv';
 import DiscordRPC from 'discord-rpc';
-import updaterPackage from 'electron-updater';
+import { createDesktopUpdater } from './desktop-updater.js';
 
-const { autoUpdater } = updaterPackage;
 const localFrontendScheme = 'amgc';
 const localFrontendOrigin = `${localFrontendScheme}://app`;
 const localFrontendUrl = `${localFrontendOrigin}/`;
@@ -132,6 +131,7 @@ let isQuitting = false;
 let discordRpcLastError = null;
 let discordRpcLastActivityAt = null;
 let discordLastArtworkStatus = null;
+let desktopUpdater = null;
 let desktopUpdateState = {
     status: 'checking',
     version: null,
@@ -175,63 +175,9 @@ function updateTaskbarButtons(window, isPlaying) {
 function initializeDesktopUpdates() {
     if (!app.isPackaged || process.platform !== 'win32') return;
 
-    autoUpdater.autoDownload = false;
-    autoUpdater.autoInstallOnAppQuit = false;
-    autoUpdater.on('update-available', info => {
-        setDesktopUpdateState({
-            status: 'available',
-            version: info.version,
-            progress: 0
-        });
-    });
-    autoUpdater.on('update-not-available', () => {
-        setDesktopUpdateState({
-            status: 'not-available',
-            version: null,
-            progress: 0
-        });
-    });
-    autoUpdater.on('download-progress', progress => {
-        setDesktopUpdateState({
-            status: 'downloading',
-            version: desktopUpdateState.version,
-            progress: Math.round(progress.percent)
-        });
-    });
-    autoUpdater.on('update-downloaded', info => {
-        setDesktopUpdateState({
-            status: 'downloaded',
-            version: info.version,
-            progress: 100
-        });
-    });
-    autoUpdater.on('error', error => {
-        console.error('No se pudo comprobar o descargar una actualización de AMGC.', error);
-        if (desktopUpdateState.status === 'downloading') {
-            setDesktopUpdateState({
-                status: 'available',
-                version: desktopUpdateState.version,
-                progress: 0,
-                error: error.message || 'No se pudo descargar la actualización.'
-            });
-        } else {
-            setDesktopUpdateState({
-                status: 'error',
-                version: null,
-                progress: 0,
-                error: error.message || 'No se pudo comprobar si hay actualizaciones.'
-            });
-        }
-    });
-
-    void autoUpdater.checkForUpdates().catch(error => {
+    desktopUpdater = createDesktopUpdater({ app, setState: setDesktopUpdateState });
+    void desktopUpdater.checkForUpdates().catch(error => {
         console.error('No se pudo comprobar si hay actualizaciones de AMGC.', error);
-        setDesktopUpdateState({
-            status: 'error',
-            version: null,
-            progress: 0,
-            error: error.message || 'No se pudo comprobar si hay actualizaciones.'
-        });
     });
 }
 
@@ -264,18 +210,26 @@ function getLocalMp3Directory() {
 }
 
 function publishYoutubeDownloadProgress(update) {
+    const hasPercent = Number.isFinite(update?.percent);
+    const hasDownloadedBytes = Number.isSafeInteger(update?.downloadedBytes)
+        && update.downloadedBytes >= 0;
     if (
         !update
         || typeof update.requestId !== 'string'
         || !/^[a-zA-Z0-9_-]{1,100}$/.test(update.requestId)
         || !['download', 'processing', 'uploading'].includes(update.phase)
-        || !Number.isFinite(update.percent)
+        || (!hasPercent && !(update.phase === 'download' && hasDownloadedBytes))
     ) return;
     const progress = {
         requestId: update.requestId,
         phase: update.phase,
-        percent: Math.min(100, Math.max(0, update.percent))
+        percent: hasPercent ? Math.min(100, Math.max(0, update.percent)) : null
     };
+    for (const field of ['downloadedBytes', 'totalBytes', 'audioSizeBytes']) {
+        if (Number.isSafeInteger(update[field]) && update[field] >= 0) {
+            progress[field] = update[field];
+        }
+    }
     BrowserWindow.getAllWindows().forEach(window => {
         if (!window.webContents.isDestroyed()) {
             window.webContents.send('amgc:youtube-download-progress', progress);
@@ -587,42 +541,27 @@ ipcMain.handle('amgc:update:get-state', event => {
 
 ipcMain.handle('amgc:update:check', async event => {
     if (!isTrustedSender(event)) throw new Error('Origen no autorizado para comprobar actualizaciones.');
-    if (!app.isPackaged || process.platform !== 'win32') {
+    if (!app.isPackaged || process.platform !== 'win32' || !desktopUpdater) {
         throw new Error('La comprobación de actualizaciones no está disponible en esta instalación.');
     }
-    return autoUpdater.checkForUpdates();
+    return desktopUpdater.checkForUpdates();
 });
 
 ipcMain.handle('amgc:update:download', async event => {
     if (!isTrustedSender(event)) throw new Error('Origen no autorizado para descargar actualizaciones.');
-    if (!app.isPackaged || desktopUpdateState.status !== 'available') {
+    if (!app.isPackaged || !desktopUpdater || desktopUpdateState.status !== 'available') {
         throw new Error('No hay una actualización disponible para descargar.');
     }
-
-    setDesktopUpdateState({
-        status: 'downloading',
-        version: desktopUpdateState.version,
-        progress: 0
-    });
-    try {
-        return await autoUpdater.downloadUpdate();
-    } catch (error) {
-        setDesktopUpdateState({
-            status: 'available',
-            version: desktopUpdateState.version,
-            progress: 0,
-            error: error.message || 'No se pudo descargar la actualización.'
-        });
-        throw error;
-    }
+    return desktopUpdater.downloadUpdate();
 });
 
-ipcMain.handle('amgc:update:install', event => {
+ipcMain.handle('amgc:update:install', async event => {
     if (!isTrustedSender(event)) throw new Error('Origen no autorizado para instalar actualizaciones.');
-    if (!app.isPackaged || desktopUpdateState.status !== 'downloaded') {
+    if (!app.isPackaged || !desktopUpdater || desktopUpdateState.status !== 'downloaded') {
         throw new Error('La actualización aún no está lista para instalarse.');
     }
-    autoUpdater.quitAndInstall(false, true);
+    await desktopUpdater.installUpdate();
+    app.quit();
 });
 
 function scheduleDiscordRpcReconnect() {
@@ -821,6 +760,17 @@ ipcMain.handle('amgc:download-youtube', async (
         if (typeof result.fileName !== 'string' || typeof result.path !== 'string') {
             throw new Error('El descargador local devolvió una respuesta incompleta.');
         }
+        if (!Number.isSafeInteger(result.audioSizeBytes) || result.audioSizeBytes < 0) {
+            throw new Error('El descargador local devolvió un tamaño de audio no válido.');
+        }
+        if (progressId) {
+            publishYoutubeDownloadProgress({
+                requestId: progressId,
+                phase: 'processing',
+                percent: 100,
+                audioSizeBytes: result.audioSizeBytes
+            });
+        }
         return result;
     }
     const encodedTitle = response.headers.get('x-amgc-audio-title');
@@ -842,7 +792,8 @@ ipcMain.handle('amgc:download-youtube', async (
         publishYoutubeDownloadProgress({
             requestId: progressId,
             phase: 'uploading',
-            percent: 100
+            percent: 100,
+            audioSizeBytes: audio.length
         });
     }
     return {
@@ -994,7 +945,8 @@ ipcMain.handle('amgc:upload-youtube-song', async (event, {
             publishYoutubeDownloadProgress({
                 requestId: progressId,
                 phase: 'uploading',
-                percent: 100
+                percent: 100,
+                audioSizeBytes: contentLength
             });
         }
         const controller = new AbortController();

@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+    compareStableVersions,
+    createDesktopUpdater,
+    getManifestSigningPayload,
+    validateUpdateManifest
+} from '../electron/desktop-updater.js';
+
+const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+
+function createManifest(overrides = {}) {
+    const manifest = {
+        channel: 'stable',
+        platform: 'windows-x64',
+        version: '3.1.5',
+        url: '3.1.5/AMGC-Setup-3.1.5.zip',
+        sha256: 'a'.repeat(64),
+        size: 128,
+        ...overrides
+    };
+    manifest.signature = sign(null, getManifestSigningPayload(manifest), privateKey).toString('base64');
+    return manifest;
+}
+
+test('compares stable three-part versions numerically', () => {
+    assert.equal(compareStableVersions('3.10.0', '3.9.9'), 1);
+    assert.equal(compareStableVersions('3.1.4', '3.1.4'), 0);
+    assert.equal(compareStableVersions('3.1.3', '3.1.4'), -1);
+    assert.throws(() => compareStableVersions('3.1.4-beta.1', '3.1.4'));
+});
+
+test('accepts a signed newer package on the configured HTTPS origin', () => {
+    const manifest = createManifest();
+    const result = validateUpdateManifest(manifest, {
+        manifestUrl: 'https://updates.example.com/stable/windows-x64/latest.json',
+        publicKey,
+        currentVersion: '3.1.4'
+    });
+    assert.equal(result.archiveUrl, 'https://updates.example.com/stable/windows-x64/3.1.5/AMGC-Setup-3.1.5.zip');
+});
+
+test('rejects modified signatures and cross-origin package URLs', () => {
+    const modified = createManifest();
+    modified.sha256 = 'b'.repeat(64);
+    assert.throws(() => validateUpdateManifest(modified, {
+        manifestUrl: 'https://updates.example.com/stable/windows-x64/latest.json',
+        publicKey,
+        currentVersion: '3.1.4'
+    }), /firma/i);
+
+    const externalUrl = createManifest({ url: 'https://attacker.example/payload.zip' });
+    assert.throws(() => validateUpdateManifest(externalUrl, {
+        manifestUrl: 'https://updates.example.com/stable/windows-x64/latest.json',
+        publicKey,
+        currentVersion: '3.1.4'
+    }), /URL.*segura/i);
+});
+
+test('does not offer an equal or older version', () => {
+    const manifest = createManifest({ version: '3.1.4' });
+    assert.equal(validateUpdateManifest(manifest, {
+        manifestUrl: 'https://updates.example.com/stable/windows-x64/latest.json',
+        publicKey,
+        currentVersion: '3.1.4'
+    }), null);
+});
+
+test('reports missing R2 configuration instead of silently disabling updates', async () => {
+    const appPath = await mkdtemp(path.join(tmpdir(), 'amgc-update-test-'));
+    const states = [];
+    try {
+        const updater = createDesktopUpdater({
+            app: {
+                getAppPath: () => appPath,
+                getVersion: () => '3.1.4'
+            },
+            setState: state => states.push(state)
+        });
+        await assert.rejects(updater.checkForUpdates(), /no está configurado/i);
+        assert.equal(states.at(-1).status, 'error');
+    } finally {
+        await rm(appPath, { recursive: true, force: true });
+    }
+});
+
+test('downloads only a package matching the signed size and SHA-256', async () => {
+    const appPath = await mkdtemp(path.join(tmpdir(), 'amgc-update-download-'));
+    const configDirectory = path.join(appPath, 'electron');
+    const packageBytes = Buffer.from('signed package bytes');
+    const manifest = createManifest({
+        size: packageBytes.length,
+        sha256: createHash('sha256').update(packageBytes).digest('hex')
+    });
+    const states = [];
+    await mkdir(configDirectory);
+    await writeFile(path.join(configDirectory, 'update-config.json'), JSON.stringify({
+        baseUrl: 'https://updates.example.com/',
+        publicKey: publicKey.export({ type: 'spki', format: 'pem' }).toString()
+    }));
+
+    try {
+        const updater = createDesktopUpdater({
+            app: {
+                getAppPath: () => appPath,
+                getPath: () => appPath,
+                getVersion: () => '3.1.4'
+            },
+            setState: state => states.push(state),
+            fetchImpl: async url => url.endsWith('latest.json')
+                ? new Response(JSON.stringify(manifest), { status: 200 })
+                : new Response(packageBytes, { status: 200 })
+        });
+
+        await updater.checkForUpdates();
+        await updater.downloadUpdate();
+        assert.equal(states.at(-1).status, 'downloaded');
+    } finally {
+        await rm(appPath, { recursive: true, force: true });
+    }
+});
+
+test('rejects and removes a downloaded package with a mismatched digest', async () => {
+    const appPath = await mkdtemp(path.join(tmpdir(), 'amgc-update-integrity-'));
+    const configDirectory = path.join(appPath, 'electron');
+    const expectedBytes = Buffer.from('expected package');
+    const manifest = createManifest({
+        size: expectedBytes.length,
+        sha256: createHash('sha256').update(expectedBytes).digest('hex')
+    });
+    const states = [];
+    await mkdir(configDirectory);
+    await writeFile(path.join(configDirectory, 'update-config.json'), JSON.stringify({
+        baseUrl: 'https://updates.example.com/',
+        publicKey: publicKey.export({ type: 'spki', format: 'pem' }).toString()
+    }));
+
+    try {
+        const updater = createDesktopUpdater({
+            app: {
+                getAppPath: () => appPath,
+                getPath: () => appPath,
+                getVersion: () => '3.1.4'
+            },
+            setState: state => states.push(state),
+            fetchImpl: async url => url.endsWith('latest.json')
+                ? new Response(JSON.stringify(manifest), { status: 200 })
+                : new Response(Buffer.from('tampered package'), { status: 200 })
+        });
+
+        await updater.checkForUpdates();
+        await assert.rejects(updater.downloadUpdate(), /SHA-256/i);
+        assert.equal(states.at(-1).status, 'available');
+        assert.deepEqual(await readdir(appPath), ['electron']);
+    } finally {
+        await rm(appPath, { recursive: true, force: true });
+    }
+});
