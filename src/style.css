@@ -570,6 +570,7 @@ input, textarea, select {
 .settings-section { display: flex; flex-direction: column; gap: 10px; width: 100%; border-bottom: 1px solid rgba(255,255,255,0.2); }
 .settings-section h3 { margin: 0 0 5px; font-size: 1.3rem; color: #fff; padding-bottom: 8px; }
 .settings-section p { font-size: 0.85rem; color: rgba(255,255,255,0.6); margin-top: 0; }
+.desktop-update-version { margin: 0; color: rgba(255,255,255,0.5); font-size: 0.75rem; }
 .keyboard-shortcuts { display: flex; flex-direction: column; gap: 7px; width: min(100%, 430px); }
 .keyboard-shortcut-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 34px; font-size: .88rem; }
 .shortcut-capture-button { min-width: 128px; padding: 6px 9px; border: 1px solid rgba(255,255,255,.2); border-radius: 4px; background: rgba(255,255,255,.06); color: #fff; font: inherit; text-align: center; cursor: pointer; }

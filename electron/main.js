@@ -1,8 +1,8 @@
 import { app, BrowserWindow, ipcMain, nativeImage, net, protocol, session, shell } from 'electron';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { appendFile, createWriteStream, openAsBlob, readFileSync } from 'node:fs';
-import { mkdir, rm, stat } from 'node:fs/promises';
+import { appendFile as appendFileCallback, createWriteStream, openAsBlob, readFileSync } from 'node:fs';
+import { appendFile, mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -36,6 +36,7 @@ const trustedOrigins = new Set([localFrontendOrigin, new URL(developmentUrl).ori
 const desktopDownloadKey = randomBytes(32).toString('hex');
 let mainWindow = null;
 let legacyStorageMigrationWindow = null;
+let desktopUpdateProgressWindow = null;
 let legacyStorageMigrationFinished = false;
 let legacyStorageMigrationStarting = null;
 let legacyStorageTransferSequence = 0;
@@ -136,19 +137,133 @@ let desktopUpdateState = {
     status: 'checking',
     version: null,
     progress: 0,
+    currentVersion: app.getVersion(),
+    updateAvailable: false,
+    logMessage: '',
+    logHistory: [],
     sequence: 0
 };
+let desktopUpdateLogPath = null;
+let desktopUpdateLogWrite = Promise.resolve();
+let lastLoggedDownloadBucket = -1;
+
+function writeDesktopUpdateLog(message, { reset = false } = {}) {
+    if (!desktopUpdateLogPath || !message) return;
+    desktopUpdateLogWrite = desktopUpdateLogWrite.then(async () => {
+        if (reset) await writeFile(desktopUpdateLogPath, '', 'utf8');
+        await appendFile(desktopUpdateLogPath, `${new Date().toISOString()} ${message}\n`, 'utf8');
+    }).catch(error => {
+        console.error('No se pudo escribir el log de actualización.', error);
+    });
+}
+
+function getDesktopUpdateLogMessage(state) {
+    if (state.error) return `Error: ${state.error}`;
+    if (state.status === 'checking') return 'Comprobando si hay actualizaciones...';
+    if (state.status === 'available') return `Actualización ${state.version} disponible.`;
+    if (state.status === 'downloading') {
+        const bucket = Math.floor((state.progress || 0) / 10) * 10;
+        if (bucket <= lastLoggedDownloadBucket) return '';
+        lastLoggedDownloadBucket = bucket;
+        return `Descargando actualización: ${state.progress || 0}%.`;
+    }
+    if (state.status === 'downloaded') return 'Descarga verificada. Preparando la instalación...';
+    if (state.status === 'installing') return `Instalando actualización ${state.version}...`;
+    if (state.status === 'not-available') return 'AMGC ya está actualizado.';
+    return '';
+}
+
+function createDesktopUpdateProgressWindow() {
+    if (desktopUpdateProgressWindow && !desktopUpdateProgressWindow.isDestroyed()) {
+        desktopUpdateProgressWindow.show();
+        desktopUpdateProgressWindow.focus();
+        return desktopUpdateProgressWindow;
+    }
+
+    const iconPath = path.join(app.getAppPath(), 'dist', 'chaos.ico');
+    const iconBuffer = readFileSync(iconPath);
+    const progressIcon = nativeImage.createFromBuffer(iconBuffer);
+    const progressIconDataUrl = `data:image/x-icon;base64,${iconBuffer.toString('base64')}`;
+    const window = new BrowserWindow({
+        width: 476,
+        height: 379,
+        minWidth: 476,
+        minHeight: 379,
+        maxWidth: 476,
+        maxHeight: 379,
+        resizable: false,
+        show: false,
+        title: 'Actualización de AMGC',
+        backgroundColor: '#050505',
+        icon: progressIcon.isEmpty() ? undefined : progressIcon,
+        autoHideMenuBar: true,
+        webPreferences: {
+            preload: path.join(app.getAppPath(), 'electron', 'update-progress-preload.cjs'),
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+            webSecurity: true
+        }
+    });
+    desktopUpdateProgressWindow = window;
+    window.on('closed', () => {
+        if (desktopUpdateProgressWindow === window) desktopUpdateProgressWindow = null;
+    });
+    window.once('ready-to-show', () => window.show());
+    window.webContents.on('did-finish-load', () => {
+        window.webContents.send('amgc:update-progress:state', {
+            ...desktopUpdateState,
+            iconDataUrl: progressIconDataUrl
+        });
+    });
+    void window.loadFile(path.join(app.getAppPath(), 'electron', 'update-progress.html')).catch(error => {
+        console.error('No se pudo abrir la ventana de progreso de actualización.', error);
+        if (!window.isDestroyed()) window.close();
+    });
+    return window;
+}
 
 function setDesktopUpdateState(nextState) {
+    const previousStatus = desktopUpdateState.status;
+    const previousError = desktopUpdateState.error;
+    const resetLog = nextState.status === 'downloading' && (nextState.progress || 0) === 0;
+    if (resetLog) {
+        desktopUpdateLogWrite = desktopUpdateLogWrite.then(() => writeFile(desktopUpdateLogPath, '', 'utf8'))
+            .catch(error => console.error('No se pudo reiniciar el log de actualización.', error));
+        desktopUpdateState.logHistory = [];
+        lastLoggedDownloadBucket = -1;
+    }
+    const logMessage = getDesktopUpdateLogMessage(nextState);
+    if (logMessage) {
+        desktopUpdateState.logHistory = [...desktopUpdateState.logHistory, logMessage].slice(-100);
+        writeDesktopUpdateLog(logMessage);
+    }
     desktopUpdateState = {
+        ...desktopUpdateState,
         ...nextState,
+        error: nextState.error || null,
+        currentVersion: app.getVersion(),
+        updateAvailable: ['available', 'downloading', 'downloaded', 'installing'].includes(nextState.status)
+            && Boolean(nextState.version),
+        logMessage,
         sequence: desktopUpdateState.sequence + 1
     };
+    const enteringUpdatePhase = ['downloading', 'downloaded', 'installing'].includes(desktopUpdateState.status)
+        && desktopUpdateState.status !== previousStatus;
+    const updatePhaseFailed = desktopUpdateState.error
+        && desktopUpdateState.error !== previousError
+        && ['downloading', 'downloaded', 'installing'].includes(previousStatus);
+    if (enteringUpdatePhase || updatePhaseFailed) {
+        createDesktopUpdateProgressWindow();
+    }
     BrowserWindow.getAllWindows().forEach(window => {
         if (!window.webContents.isDestroyed()) {
             window.webContents.send('amgc:update-state', desktopUpdateState);
         }
     });
+    if (desktopUpdateProgressWindow && !desktopUpdateProgressWindow.isDestroyed()) {
+        desktopUpdateProgressWindow.webContents.send('amgc:update-progress:state', desktopUpdateState);
+    }
 }
 
 function updateTaskbarButtons(window, isPlaying) {
@@ -175,6 +290,7 @@ function updateTaskbarButtons(window, isPlaying) {
 function initializeDesktopUpdates() {
     if (!app.isPackaged || process.platform !== 'win32') return;
 
+    desktopUpdateLogPath = path.join(app.getPath('userData'), 'update-helper.log');
     desktopUpdater = createDesktopUpdater({ app, setState: setDesktopUpdateState });
     void desktopUpdater.checkForUpdates().catch(error => {
         console.error('No se pudo comprobar si hay actualizaciones de AMGC.', error);
@@ -183,7 +299,7 @@ function initializeDesktopUpdates() {
 
 function logDiscordRpc(message) {
     const line = `${new Date().toISOString()} ${message}\n`;
-    appendFile(path.join(app.getPath('userData'), 'discord-rpc.log'), line, error => {
+    appendFileCallback(path.join(app.getPath('userData'), 'discord-rpc.log'), line, error => {
         if (error) console.error('[Discord RPC] No se pudo escribir el registro local.', error);
     });
 }
@@ -560,7 +676,17 @@ ipcMain.handle('amgc:update:install', async event => {
     if (!app.isPackaged || !desktopUpdater || desktopUpdateState.status !== 'downloaded') {
         throw new Error('La actualización aún no está lista para instalarse.');
     }
-    await desktopUpdater.installUpdate();
+    try {
+        await desktopUpdater.installUpdate();
+    } catch (error) {
+        setDesktopUpdateState({
+            ...desktopUpdateState,
+            status: 'downloaded',
+            error: error.message || 'No se pudo iniciar el helper de actualización.'
+        });
+        throw error;
+    }
+    await desktopUpdateLogWrite;
     app.quit();
 });
 

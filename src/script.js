@@ -987,6 +987,7 @@ export function initMusicPlayer() {
     const btnDesktopUpdate = document.getElementById("btn-desktop-update");
     const desktopUpdateIcon = btnDesktopUpdate?.querySelector('.desktop-update-icon');
     const desktopUpdateDot = document.getElementById("desktop-update-dot");
+    const desktopUpdateVersion = document.getElementById("desktop-update-version");
     const unreadMessageIndicator = document.getElementById("unread-message-indicator");
     const chatFriendsList = document.getElementById("chat-friends-list");
     const chatFriendsView = document.getElementById("chat-friends-view");
@@ -1004,8 +1005,18 @@ export function initMusicPlayer() {
 
     let desktopUpdateState = null;
     const renderDesktopUpdateState = state => {
-        if (!btnDesktopUpdate || !state) return;
+        if (!state) return;
         desktopUpdateState = state;
+        const showVersionUpdate = state.updateAvailable === true
+            && typeof state.currentVersion === 'string'
+            && typeof state.version === 'string';
+        if (desktopUpdateVersion) {
+            desktopUpdateVersion.hidden = !showVersionUpdate;
+            desktopUpdateVersion.textContent = showVersionUpdate
+                ? `Versión actual: ${state.currentVersion} · Última versión: ${state.version}`
+                : '';
+        }
+        if (!btnDesktopUpdate) return;
         const versionLabel = state.version ? ` v${state.version}` : '';
         if (state.status === 'error') {
             btnDesktopUpdate.hidden = false;
@@ -1039,7 +1050,9 @@ export function initMusicPlayer() {
         } else {
             btnDesktopUpdate.disabled = false;
             btnDesktopUpdate.setAttribute('aria-label', `Reiniciar para instalar actualización${versionLabel}`);
-            btnDesktopUpdate.title = `Reiniciar para instalar actualización${versionLabel}`;
+            btnDesktopUpdate.title = state.error
+                ? `${state.error} Pulsa para reintentar la instalación.`
+                : `Reiniciar para instalar actualización${versionLabel}`;
             if (desktopUpdateIcon) desktopUpdateIcon.textContent = '↻';
         }
     };

@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+    <title>Actualización de AMGC</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        font-family: "Segoe UI", sans-serif;
+        background: #050505;
+        color: #ededed;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; padding: 18px; background: #050505; }
+      main { display: flex; flex-direction: column; gap: 12px; }
+      header { display: flex; align-items: center; gap: 12px; min-height: 60px; }
+      header img { width: 40px; height: 40px; object-fit: contain; }
+      .update-heading { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 7px; }
+      h1 { margin: 0; font-size: 15px; font-weight: 600; }
+      #update-status { display: block; margin-top: 3px; color: #aaa; font-size: 11px; }
+      #update-status[data-error="true"] { color: #ff7777; }
+      .progress-row { display: flex; align-items: center; gap: 10px; }
+      .progress-track { height: 8px; flex: 1; overflow: hidden; border-radius: 5px; background: #252525; }
+      #progress-fill { width: 0; height: 100%; border-radius: inherit; background: #a855f7; transition: width 160ms ease; }
+      #progress-label { width: 34px; color: #bbb; font-size: 10px; text-align: right; }
+      #update-log {
+        height: 205px;
+        overflow: auto;
+        padding: 9px;
+        border: 1px solid #282828;
+        border-radius: 4px;
+        background: #0b0b0b;
+        color: #bdbdbd;
+        font: 10px/1.45 Consolas, "Courier New", monospace;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <img id="amgc-logo" alt="AMGC" hidden>
+        <div class="update-heading">
+          <div>
+            <h1>Actualización de AMGC</h1>
+            <small id="update-status" role="status" aria-live="polite">Preparando actualización...</small>
+          </div>
+          <div class="progress-row" aria-label="Progreso de la descarga">
+            <div class="progress-track"><div id="progress-fill"></div></div>
+            <span id="progress-label">0%</span>
+          </div>
+        </div>
+      </header>
+      <div id="update-log" role="log" aria-live="polite" aria-label="Registro de actualización"></div>
+    </main>
+    <script src="./update-progress-renderer.js"></script>
+  </body>
+</html>

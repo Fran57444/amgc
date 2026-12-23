@@ -370,6 +370,7 @@ function App() {
             <h2>Ajustes</h2>
           </div>
           <div className="settings-wrapper">
+            <p id="desktop-update-version" className="desktop-update-version" hidden aria-live="polite"></p>
             <div className="settings-section">
               <h3>Reproducción</h3>
               <div className="field-row">

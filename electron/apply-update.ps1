@@ -12,10 +12,47 @@ $failedDirectory = $null
 $newProcess = $null
 $replacementHealthy = $false
 $logPath = $null
+$progressPath = $null
+$progressScriptPath = $null
+$progressIconPath = $null
+$progressPercent = 0
 
 function Write-UpdateLog([string]$message) {
     if ($script:logPath) {
-        Add-Content -LiteralPath $script:logPath -Value "$(Get-Date -Format o) $message"
+        Add-Content -LiteralPath $script:logPath -Value "$(Get-Date -Format o) $message" -Encoding UTF8
+    }
+}
+
+function Write-UpdateProgress([string]$status, [int]$progress, [string]$message) {
+    $script:progressPercent = [Math]::Max(0, [Math]::Min(100, $progress))
+    Write-UpdateLog $message
+    if (-not $script:progressPath) {
+        return
+    }
+    $progressFile = [ordered]@{
+        status = $status
+        progress = $script:progressPercent
+        message = $message
+    } | ConvertTo-Json -Compress
+    $temporaryProgressPath = "$($script:progressPath).tmp"
+    try {
+        Set-Content -LiteralPath $temporaryProgressPath -Value $progressFile -Encoding UTF8
+        Move-Item -LiteralPath $temporaryProgressPath -Destination $script:progressPath -Force
+    } catch {
+        Write-UpdateLog "No se pudo actualizar el indicador visual: $($_.Exception.Message)"
+    }
+}
+
+function Start-UpdateProgressMonitor {
+    if (-not $script:progressPath -or -not $script:progressScriptPath -or -not (Test-Path -LiteralPath $script:progressScriptPath -PathType Leaf)) {
+        Write-UpdateLog 'No se encontró la ventana de progreso del helper.'
+        return
+    }
+    $arguments = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$($script:progressScriptPath)`" -LogPath `"$($script:logPath)`" -ProgressPath `"$($script:progressPath)`" -IconPath `"$($script:progressIconPath)`""
+    try {
+        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -ErrorAction Stop | Out-Null
+    } catch {
+        Write-UpdateLog "No se pudo abrir la ventana de progreso: $($_.Exception.Message)"
     }
 }
 
@@ -59,6 +96,10 @@ try {
     $archivePath = [IO.Path]::GetFullPath([string]$config.archivePath)
     $userDataDirectory = [IO.Path]::GetFullPath([string]$config.userDataDirectory)
     $logPath = Join-Path $userDataDirectory 'update-helper.log'
+    $helperDirectory = Join-Path $userDataDirectory 'update-helper'
+    $progressPath = Join-Path $helperDirectory 'progress.json'
+    $progressScriptPath = Join-Path $helperDirectory 'update-progress-window.ps1'
+    $progressIconPath = Join-Path $helperDirectory 'chaos.ico'
     $exePath = Join-Path $installDirectory 'AMGC.exe'
     $appArchivePath = Join-Path $installDirectory 'resources\app.asar'
     $unpackedAppPath = Join-Path $installDirectory 'resources\app'
@@ -77,18 +118,29 @@ try {
         throw 'La verificación del paquete descargado no es válida.'
     }
 
-    Write-UpdateLog "Esperando el cierre del proceso AMGC $($config.processId)."
+    Write-UpdateProgress 'installing' 5 "Preparando la actualización a la versión $($config.version)..."
+    Start-UpdateProgressMonitor
+    Write-UpdateProgress 'installing' 10 "Esperando el cierre de AMGC (PID $($config.processId))..."
     $processSnapshot = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId)
-    $childProcessIds = @(Get-ChildProcessIds ([int]$config.processId) $processSnapshot)
+    $childProcessIds = @(
+        Get-ChildProcessIds ([int]$config.processId) $processSnapshot |
+            Where-Object { $null -ne $_ -and [int]$_ -gt 0 } |
+            ForEach-Object { [int]$_ } |
+            Select-Object -Unique
+    )
     if (Get-Process -Id ([int]$config.processId) -ErrorAction SilentlyContinue) {
         Wait-Process -Id ([int]$config.processId) -Timeout 180 -ErrorAction Stop
     }
     foreach ($childProcessId in $childProcessIds) {
+        if ($null -eq $childProcessId -or [int]$childProcessId -le 0) {
+            continue
+        }
         if (Get-Process -Id $childProcessId -ErrorAction SilentlyContinue) {
             Wait-Process -Id $childProcessId -Timeout 180 -ErrorAction Stop
         }
     }
 
+    Write-UpdateProgress 'installing' 22 'Verificando la integridad del paquete descargado...'
     $archiveHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($archiveHash -ne [string]$config.sha256) {
         throw 'La verificación del paquete descargado falló antes de instalar.'
@@ -99,16 +151,20 @@ try {
     $stageDirectory = Join-Path $parentDirectory ".AMGC-stage-$token"
     $backupDirectory = Join-Path $parentDirectory ".AMGC-backup-$token"
     $failedDirectory = Join-Path $parentDirectory ".AMGC-failed-$token"
+    Write-UpdateProgress 'installing' 35 'Descomprimiendo la actualización...'
     Expand-Archive -LiteralPath $archivePath -DestinationPath $stageDirectory
 
+    Write-UpdateProgress 'installing' 55 'Validando los archivos de la nueva versión...'
     if ((-not (Test-Path -LiteralPath (Join-Path $stageDirectory 'AMGC.exe') -PathType Leaf)) -or (-not (Test-Path -LiteralPath (Join-Path $stageDirectory 'resources\app.asar') -PathType Leaf))) {
         throw 'El paquete no contiene la estructura esperada de AMGC.'
     }
 
+    Write-UpdateProgress 'installing' 65 'Reemplazando los archivos de AMGC...'
     Move-Item -LiteralPath $installDirectory -Destination $backupDirectory
     Move-Item -LiteralPath $stageDirectory -Destination $installDirectory
     $stageDirectory = $null
 
+    Write-UpdateProgress 'installing' 82 'Iniciando la nueva versión...'
     Start-InstalledAMGC
     $newProcess = $null
     $startedSuccessfully = $false
@@ -141,9 +197,9 @@ try {
     if ($ConfigPath) {
         Remove-Item -LiteralPath $ConfigPath -Force
     }
-    Write-UpdateLog "Actualización a la versión $($config.version) completada."
+    Write-UpdateProgress 'complete' 100 "Actualización a la versión $($config.version) completada."
 } catch {
-    Write-UpdateLog "Falló la actualización: $($_.Exception.Message)"
+    Write-UpdateProgress 'error' $progressPercent "Falló la actualización: $($_.Exception.Message)"
 
     if ($replacementHealthy) {
         Write-UpdateLog 'La nueva versión arrancó; se conserva la instalación y los archivos de recuperación.'

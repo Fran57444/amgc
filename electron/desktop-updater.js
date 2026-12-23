@@ -392,6 +392,17 @@ export function createDesktopUpdater({ app, setState, fetchImpl = fetch }) {
                     path.join(app.getAppPath(), 'electron', 'apply-update.ps1'),
                     'utf8'
                 );
+                const progressWindowContents = await readFile(
+                    path.join(app.getAppPath(), 'electron', 'update-progress-window.ps1'),
+                    'utf8'
+                );
+                const progressIconContents = await readFile(
+                    path.join(app.getAppPath(), 'dist', 'chaos.ico')
+                );
+                const progressScriptPath = path.join(helperDirectory, 'update-progress-window.ps1');
+                const progressIconPath = path.join(helperDirectory, 'chaos.ico');
+                await writeFile(progressScriptPath, progressWindowContents, { mode: 0o600 });
+                await writeFile(progressIconPath, progressIconContents, { mode: 0o600 });
                 const helperConfig = {
                     installDirectory,
                     archivePath,
