@@ -120,6 +120,10 @@ test('orders 3.1.8e after 3.1.8d for the helper handoff fix', () => {
     assert.equal(compareStableVersions('3.1.8e', '3.1.8d'), 1);
 });
 
+test('orders 3.1.8f after 3.1.8e for the next updater test release', () => {
+    assert.equal(compareStableVersions('3.1.8f', '3.1.8e'), 1);
+});
+
 test('accepts installed Electron apps with an unpacked resources/app directory', async () => {
     const installDirectory = await mkdtemp(path.join(tmpdir(), 'amgc-install-layout-'));
     const resourcesDirectory = path.join(installDirectory, 'resources');
