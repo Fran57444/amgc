@@ -93,6 +93,21 @@ test('accepts the 3.1.8a release version and compares it with Electron normalize
     }), null);
 });
 
+test('offers 3.1.8b as an update over the installed 3.1.8a version', () => {
+    const manifest = createManifest({
+        version: '3.1.8b',
+        url: '3.1.8b/AMGC-Setup-3.1.8-b.zip'
+    });
+    const result = validateUpdateManifest(manifest, {
+        manifestUrl: 'https://updates.example.com/stable/windows-x64/latest.json',
+        publicKey,
+        currentVersion: '3.1.8-a'
+    });
+
+    assert.equal(result.version, '3.1.8b');
+    assert.equal(compareStableVersions('3.1.8b', '3.1.8a'), 1);
+});
+
 test('accepts installed Electron apps with an unpacked resources/app directory', async () => {
     const installDirectory = await mkdtemp(path.join(tmpdir(), 'amgc-install-layout-'));
     const resourcesDirectory = path.join(installDirectory, 'resources');
