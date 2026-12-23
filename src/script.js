@@ -51,141 +51,14 @@ import {
     getPlaybackLastHeardAt,
     getPlaybackLastHeardLabel
 } from './playbackActivity.js';
-
-function startRenderWakeupMonitor(apiUrl, isDesktopApp) {
-    if (!isDesktopApp) return () => {};
-    const popup = document.getElementById('render-wakeup-popup');
-    const title = document.getElementById('render-wakeup-popup-title');
-    if (!popup || !title) return () => {};
-
-    const apiBase = new URL(apiUrl, window.location.href);
-    if (['localhost', '127.0.0.1'].includes(apiBase.hostname)) return () => {};
-    const healthUrl = new URL('/healthz', apiBase).href;
-    let stopped = false;
-    let ready = false;
-    let inFlightController = null;
-    let slowTimer = null;
-    let timeoutTimer = null;
-    let retryTimer = null;
-    let hideTimer = null;
-
-    const show = nextTitle => {
-        if (hideTimer) clearTimeout(hideTimer);
-        title.textContent = nextTitle;
-        popup.hidden = false;
-        popup.classList.remove('error');
-        popup.classList.add('active');
-    };
-    const hide = () => {
-        popup.classList.remove('active');
-        if (hideTimer) clearTimeout(hideTimer);
-        hideTimer = setTimeout(() => {
-            if (!popup.classList.contains('active')) popup.hidden = true;
-        }, 250);
-    };
-    const scheduleRetry = delay => {
-        if (stopped || ready || retryTimer) return;
-        retryTimer = setTimeout(() => {
-            retryTimer = null;
-            void checkHealth();
-        }, delay);
-    };
-    const checkHealth = async () => {
-        if (stopped || ready || inFlightController) return;
-        if (!navigator.onLine) {
-            hide();
-            return;
-        }
-
-        const controller = new AbortController();
-        inFlightController = controller;
-        slowTimer = setTimeout(() => {
-            show('Conectando con Render…');
-        }, 1500);
-        timeoutTimer = setTimeout(() => controller.abort(), 12000);
-        try {
-            const response = await fetch(healthUrl, {
-                cache: 'no-store',
-                signal: controller.signal
-            });
-            if (response.ok) {
-                ready = true;
-                hide();
-                return;
-            }
-            if (response.status === 503) {
-                let health = null;
-                try {
-                    health = await response.json();
-                } catch (error) {
-                    console.warn('Render devolvió un estado de salud ilegible.', error);
-                }
-                if (health?.status === 'starting') {
-                    show('Render se está iniciando…');
-                } else {
-                    show('Render aún no está disponible…');
-                }
-                scheduleRetry(6000);
-                return;
-            }
-            if (response.status >= 500) {
-                show('Render aún no está disponible…');
-                scheduleRetry(10000);
-                return;
-            }
-            ready = true;
-            hide();
-        } catch {
-            if (stopped) return;
-            if (!navigator.onLine) {
-                hide();
-                return;
-            }
-            show('Conectando con Render…');
-            scheduleRetry(10000);
-        } finally {
-            if (slowTimer) clearTimeout(slowTimer);
-            if (timeoutTimer) clearTimeout(timeoutTimer);
-            slowTimer = null;
-            timeoutTimer = null;
-            inFlightController = null;
-        }
-    };
-    const handleOnline = () => {
-        if (retryTimer) clearTimeout(retryTimer);
-        retryTimer = null;
-        void checkHealth();
-    };
-    const handleOffline = () => {
-        if (retryTimer) clearTimeout(retryTimer);
-        retryTimer = null;
-        inFlightController?.abort();
-        hide();
-    };
-
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-    void checkHealth();
-    return () => {
-        stopped = true;
-        if (retryTimer) clearTimeout(retryTimer);
-        if (slowTimer) clearTimeout(slowTimer);
-        if (timeoutTimer) clearTimeout(timeoutTimer);
-        if (hideTimer) clearTimeout(hideTimer);
-        inFlightController?.abort();
-        window.removeEventListener('online', handleOnline);
-        window.removeEventListener('offline', handleOffline);
-        popup.hidden = true;
-        popup.classList.remove('active');
-    };
-}
+import { startRenderWakeupMonitor } from './renderWakeup.js';
 
 export function initMusicPlayer() {
     const API_URL = import.meta.env.VITE_API_URL || '/api';
     const realtimeEnabled = import.meta.env.VITE_REALTIME_ENABLED !== 'false';
-    const stopRenderWakeupMonitor = startRenderWakeupMonitor(
+    const renderWakeupMonitor = startRenderWakeupMonitor(
         API_URL,
-        window.amgcDesktop?.isDesktopApp === true
+        { enabled: window.amgcDesktop?.isDesktopApp === true }
     );
     const desktopYoutubeDownloader = window.amgcDesktop?.downloadYoutubeAudio;
     const desktopYoutubeSongUploader = window.amgcDesktop?.uploadYoutubeSong;
@@ -548,8 +421,17 @@ export function initMusicPlayer() {
     const apiFetch = async (url, options = {}, allowOfflineAuthCheck = false) => {
         const isLoginRequest = String(url).includes('/auth/login');
         const isOfflineAuthCheck = allowOfflineAuthCheck
-            && String(url).includes('/auth/me')
-            && String(options.method || 'GET').toUpperCase() === 'GET';
+            && (
+                (
+                    String(url).includes('/auth/me')
+                    && String(options.method || 'GET').toUpperCase() === 'GET'
+                )
+                || (
+                    window.amgcDesktop?.isDesktopApp === true
+                    && String(url).includes('/auth/desktop-session/refresh')
+                    && String(options.method || 'GET').toUpperCase() === 'POST'
+                )
+            );
         if (!navigator.onLine || (offlineOnly && !isLoginRequest && !isOfflineAuthCheck)) {
             const error = new Error('Esta acción requiere conexión. El contenido guardado sigue disponible offline.');
             error.name = 'OfflineModeError';
@@ -580,14 +462,21 @@ export function initMusicPlayer() {
             callerSignal?.removeEventListener('abort', abortFromCaller);
         }
         if (response.status === 401 && !String(url).includes('/auth/login')) {
-            accessToken = '';
-            provisionalCachedSession = false;
-            desktopSavedSessionValidated = false;
-            localStorage.removeItem(accessTokenStorageKey);
-            localStorage.removeItem('amgc-user');
-            socket.disconnect();
-            const overlay = document.getElementById('auth-overlay');
-            if (overlay) overlay.style.display = 'flex';
+            if (window.amgcDesktop?.isDesktopApp === true) {
+                offlineOnly = true;
+                socket.disconnect();
+                syncOfflineStatusIndicators();
+                updateOfflineCacheStatus('La sesión local se conserva, pero Render rechazó la sesión. Los cambios online se reanudarán cuando se pueda validar.');
+            } else {
+                accessToken = '';
+                provisionalCachedSession = false;
+                desktopSavedSessionValidated = false;
+                localStorage.removeItem(accessTokenStorageKey);
+                localStorage.removeItem('amgc-user');
+                socket.disconnect();
+                const overlay = document.getElementById('auth-overlay');
+                if (overlay) overlay.style.display = 'flex';
+            }
         }
         return response;
     };
@@ -677,15 +566,23 @@ export function initMusicPlayer() {
                 signal: controller.signal
             });
             if (response.status === 401) {
-                accessToken = '';
-                provisionalCachedSession = false;
-                desktopSavedSessionValidated = false;
-                localStorage.removeItem(accessTokenStorageKey);
                 if (offlineRecoveryTimer) {
                     clearInterval(offlineRecoveryTimer);
                     offlineRecoveryTimer = null;
                 }
-                if (authOverlay) authOverlay.style.display = 'flex';
+                if (window.amgcDesktop?.isDesktopApp === true) {
+                    offlineOnly = true;
+                    syncOfflineStatusIndicators();
+                    syncAccessControls();
+                    socket.disconnect();
+                    updateOfflineCacheStatus('La sesión local se conserva, pero Render rechazó la sesión. Los cambios online se reanudarán cuando se pueda validar.');
+                } else {
+                    accessToken = '';
+                    provisionalCachedSession = false;
+                    desktopSavedSessionValidated = false;
+                    localStorage.removeItem(accessTokenStorageKey);
+                    if (authOverlay) authOverlay.style.display = 'flex';
+                }
                 return false;
             }
             if (!response.ok) return false;
@@ -1460,6 +1357,7 @@ export function initMusicPlayer() {
     let previousSecretPhrase = '';
     let nowPlayingLyricAnimationTimeout = null;
     let nowPlayingLyricPendingIndex = null;
+    let lyricsPlaybackFrame = null;
 
     function getCurrentTrack() {
         if (currentTrackId !== null) {
@@ -1939,6 +1837,41 @@ export function initMusicPlayer() {
         }
     }
 
+    function stopLyricsPlaybackFrame() {
+        if (lyricsPlaybackFrame === null) return;
+        cancelAnimationFrame(lyricsPlaybackFrame);
+        lyricsPlaybackFrame = null;
+    }
+
+    function updateLyricsPlaybackFrame() {
+        lyricsPlaybackFrame = null;
+        const playback = getRemotePlaybackSession();
+        if (playback ? playback.isPlaying === false : audio.paused) return;
+
+        if (playback) {
+            updateCurrentLyric(getLyricsTrack(), getSharedPlaybackTime(playback));
+        } else {
+            const track = getCurrentTrack();
+            if (track && isCurrentAudioSource(track)) {
+                updateCurrentLyric(track, Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
+            }
+        }
+        if (isLyricsMode) updateLyricsPlaybackProgress();
+        lyricsPlaybackFrame = requestAnimationFrame(updateLyricsPlaybackFrame);
+    }
+
+    function syncLyricsPlaybackFrame() {
+        const playback = getRemotePlaybackSession();
+        const isPlaying = playback ? playback.isPlaying !== false : !audio.paused;
+        if (!isPlaying) {
+            stopLyricsPlaybackFrame();
+            return;
+        }
+        if (lyricsPlaybackFrame === null) {
+            lyricsPlaybackFrame = requestAnimationFrame(updateLyricsPlaybackFrame);
+        }
+    }
+
     nowPlayingLyricTrack?.addEventListener('transitionend', event => {
         if (
             event.target === nowPlayingLyricNext
@@ -1987,9 +1920,21 @@ export function initMusicPlayer() {
                 setLyricAssignedColorsAppearance(nowPlayingLyricNext, true);
                 setLyricAssignedColorsAppearance(nowPlayingLyricIncoming, false, '#929292');
                 nowPlayingLyricPendingIndex = activeIndex;
+                const nextLyricTime = lyrics[activeIndex + 1]?.time;
+                const transitionDuration = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+                    ? 1
+                    : Math.min(
+                        620,
+                        nextLyricTime !== undefined
+                            ? Math.max(0, (nextLyricTime - time) * 1000)
+                            : 620
+                    );
+                nowPlayingLyric.style.setProperty('--lyric-transition-duration', `${transitionDuration}ms`);
                 nowPlayingLyric.classList.add('is-advancing');
-                const transitionDuration = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 20 : 900;
-                nowPlayingLyricAnimationTimeout = setTimeout(finishNowPlayingLyricTransition, transitionDuration);
+                nowPlayingLyricAnimationTimeout = setTimeout(
+                    finishNowPlayingLyricTransition,
+                    transitionDuration + 50
+                );
                 return;
             }
 
@@ -3939,6 +3884,7 @@ export function initMusicPlayer() {
             }
             const hadRemotePlayback = Boolean(sharedDevicePlayback);
             sharedDevicePlayback = null;
+            syncLyricsPlaybackFrame();
             syncAccountQueue();
             if (sharedPlaybackClockTimer) clearInterval(sharedPlaybackClockTimer);
             sharedPlaybackClockTimer = null;
@@ -3967,6 +3913,7 @@ export function initMusicPlayer() {
         }
         playbackOwnerConfirmed = false;
         sharedDevicePlayback = playback;
+        syncLyricsPlaybackFrame();
         syncAccountQueue();
         playbackActivityUserId = null;
         sharedPlaybackPlaying = false;
@@ -3980,8 +3927,6 @@ export function initMusicPlayer() {
         if (playback.isPlaying !== false) {
             sharedPlaybackClockTimer = setInterval(() => {
                 renderSharedPlaybackStatus();
-                updateCurrentLyric(getLyricsTrack(), getSharedPlaybackTime(sharedDevicePlayback));
-                if (isLyricsMode) updateLyricsPlaybackProgress();
                 if (isProfileMode) updateProfileActivityProgress();
             }, 1000);
         }
@@ -6517,8 +6462,7 @@ export function initMusicPlayer() {
     const cachedOfflineUser = getCachedOfflineUser();
     const canUseDesktopSavedSession = window.amgcDesktop?.isDesktopApp === true
         && currentSavedUser?._id
-        && accessToken
-        && isOfflineEnabledFor(currentSavedUser._id);
+        && accessToken;
     if (
         !navigator.onLine
         && !canUseDesktopSavedSession
@@ -6535,12 +6479,22 @@ export function initMusicPlayer() {
         updateOfflineCacheStatus('Sin conexión. Inicia sesión con la contraseña de este dispositivo para abrir el contenido guardado.');
     } else if (currentSavedUser && accessToken) {
         if (authUsername) authUsername.value = currentSavedUser.username || '';
-        const canStartFromCachedSession = (
-            window.amgcDesktop?.isDesktopApp === true || navigator.onLine
-        )
-            && isOfflineEnabledFor(currentSavedUser._id);
+        const isDesktopApp = window.amgcDesktop?.isDesktopApp === true;
+        const canStartFromCachedSession = isDesktopApp
+            || (navigator.onLine && isOfflineEnabledFor(currentSavedUser._id));
         const restoreCachedSession = async () => {
             if (!canStartFromCachedSession) return false;
+            provisionalCachedSession = true;
+            offlineOnly = true;
+            offlineModeEnabled = isOfflineEnabledFor(currentSavedUser._id);
+            setStoredUser(currentSavedUser);
+            if (offlineModeToggle) offlineModeToggle.checked = offlineModeEnabled;
+            socket.disconnect();
+            syncOfflineStatusIndicators();
+            syncAccessControls();
+            renderProfile();
+            hideAuthOverlay();
+
             let cachedLibrary;
             let cachedPlaylists;
             try {
@@ -6550,15 +6504,16 @@ export function initMusicPlayer() {
                 ]);
             } catch (error) {
                 console.warn('No se pudo abrir la biblioteca local antes de validar la sesión.', error);
-                return false;
+                startOfflineRecoveryTimer();
+                updateOfflineCacheStatus('Sesión guardada en este dispositivo. Render validará la sesión cuando haya conexión.');
+                return true;
             }
-            if (!cachedLibrary) return false;
+            if (!cachedLibrary) {
+                startOfflineRecoveryTimer();
+                updateOfflineCacheStatus('Sesión guardada en este dispositivo. Render validará la sesión cuando haya conexión.');
+                return true;
+            }
 
-            provisionalCachedSession = true;
-            offlineOnly = true;
-            offlineModeEnabled = true;
-            setStoredUser(currentSavedUser);
-            if (offlineModeToggle) offlineModeToggle.checked = true;
             playlist = Array.isArray(cachedLibrary.songs) ? cachedLibrary.songs : [];
             musicCatalogUserId = String(currentSavedUser._id);
             musicCatalogLoaded = true;
@@ -6579,16 +6534,14 @@ export function initMusicPlayer() {
             renderProfile();
             hideAuthOverlay();
             startOfflineRecoveryTimer();
-            updateOfflineCacheStatus(
-                'Reproducción local disponible. Render está validando la sesión; los cambios online se reanudarán cuando esté listo.'
-            );
+            updateOfflineCacheStatus('Sesión guardada en este dispositivo. Render validará la sesión cuando haya conexión.');
             return true;
         };
         const restoreSession = async () => {
             if (canStartFromCachedSession) {
                 offlineOnly = true;
-                offlineModeEnabled = true;
-                if (offlineModeToggle) offlineModeToggle.checked = true;
+                offlineModeEnabled = isOfflineEnabledFor(currentSavedUser._id);
+                if (offlineModeToggle) offlineModeToggle.checked = offlineModeEnabled;
                 await restoreCachedSession();
                 if (!provisionalCachedSession) {
                     offlineOnly = false;
@@ -6600,11 +6553,34 @@ export function initMusicPlayer() {
                 ? setTimeout(() => authController.abort(), 15000)
                 : null;
             try {
-                const response = await apiFetch(
+                let response = await apiFetch(
                     `${API_URL}/auth/me`,
                     authController ? { signal: authController.signal } : {},
                     provisionalCachedSession
                 );
+                if (response.status === 401 && isDesktopApp) {
+                    const refreshResponse = await apiFetch(
+                        `${API_URL}/auth/desktop-session/refresh`,
+                        {
+                            method: 'POST',
+                            headers: { 'X-AMGC-Client': 'desktop' }
+                        },
+                        true
+                    );
+                    if (refreshResponse.ok) {
+                        const refreshedToken = await refreshResponse.json();
+                        if (typeof refreshedToken?.token !== 'string' || !refreshedToken.token) {
+                            throw new Error('El servidor no pudo renovar la sesión guardada.');
+                        }
+                        accessToken = refreshedToken.token;
+                        localStorage.setItem(accessTokenStorageKey, accessToken);
+                        response = await apiFetch(
+                            `${API_URL}/auth/me`,
+                            authController ? { signal: authController.signal } : {},
+                            provisionalCachedSession
+                        );
+                    }
+                }
                 if (authTimeout) clearTimeout(authTimeout);
                 if (!response.ok) {
                     throw new Error(`El servidor respondió ${response.status} al restaurar la sesión.`);
@@ -6650,7 +6626,7 @@ export function initMusicPlayer() {
                     syncOfflineStatusIndicators();
                     startOfflineRecoveryTimer();
                     updateOfflineCacheStatus(
-                        'Render sigue iniciando. Puedes reproducir el contenido guardado; la sesión se volverá a validar automáticamente.'
+                        'Sesión guardada en este dispositivo. Render validará la sesión automáticamente cuando vuelva a estar disponible.'
                     );
                     return;
                 }
@@ -6751,7 +6727,10 @@ export function initMusicPlayer() {
             try {
                 const response = await apiFetch(`${API_URL}/auth/login`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: {
+                        'Content-Type': 'application/json',
+                        ...(window.amgcDesktop?.isDesktopApp === true ? { 'X-AMGC-Client': 'desktop' } : {})
+                    },
                     body: JSON.stringify({ username, password })
                 });
 
@@ -14001,10 +13980,12 @@ export function initMusicPlayer() {
 
     audio.addEventListener('play', () => { 
         if (getRemotePlaybackSession()) {
+            syncLyricsPlaybackFrame();
             pauseForRemotePlayback();
             return;
         }
         sharedDevicePlayback = null;
+        syncLyricsPlaybackFrame();
         if (sharedPlaybackClockTimer) clearInterval(sharedPlaybackClockTimer);
         sharedPlaybackClockTimer = null;
         renderSharedPlaybackStatus();
@@ -14052,6 +14033,7 @@ export function initMusicPlayer() {
             updatePlaybackControlLock();
             return;
         }
+        syncLyricsPlaybackFrame();
         desktopSetTaskbarPlaybackState?.(false);
         if (!playbackNavigationSideEffectsPending) updateDiscordPresence();
         recordOfflineListeningProgress(
@@ -15806,10 +15788,11 @@ export function initMusicPlayer() {
         if (profileActivityTimer) clearInterval(profileActivityTimer);
         if (offlineRecoveryTimer) clearInterval(offlineRecoveryTimer);
         if (offlineDownloadPopupTimer) clearTimeout(offlineDownloadPopupTimer);
-        stopRenderWakeupMonitor();
+        renderWakeupMonitor.stop();
         if (friendCacheSaveTimer) clearTimeout(friendCacheSaveTimer);
         offlineMediaManager.dispose();
         cancelAnimationFrame(spinAf);
+        stopLyricsPlaybackFrame();
         clearTimeout(autoSpinTimer);
         if (nowPlayingLyricAnimationTimeout) clearTimeout(nowPlayingLyricAnimationTimeout);
         document.removeEventListener('click', unlockAudio);

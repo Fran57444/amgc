@@ -19,6 +19,7 @@ import { Readable } from 'node:stream';
 import ytdl from '@distube/ytdl-core';
 import youtubedl from 'youtube-dl-exec';
 import { parseYtDlpDownloadProgress } from './youtubeDownloadProgress.js';
+import { createAccessToken, verifyDesktopTokenForRefresh } from './accessToken.js';
 import ffmpegPath from 'ffmpeg-static';
 import { Server as SocketIOServer } from 'socket.io';
 import bcrypt from 'bcryptjs';
@@ -65,7 +66,6 @@ if (jwtSecret.length < 32) {
   throw new Error('JWT_SECRET debe contener al menos 32 caracteres.');
 }
 const spotifyEncryptionKey = scryptSync(jwtSecret, 'amgc-spotify-refresh-token', 32);
-const JWT_EXPIRES_IN = '7d';
 let passwordMigrationComplete = false;
 let databaseInitializationPromise = null;
 app.use(cors());
@@ -297,13 +297,6 @@ async function bootstrapInitialAdmin() {
     isOnline: false
   }).save();
   console.log('Se creó el administrador inicial desde variables de entorno.');
-}
-
-function createAccessToken(user) {
-  return jwt.sign({}, jwtSecret, {
-    subject: String(user._id),
-    expiresIn: JWT_EXPIRES_IN
-  });
 }
 
 const songSchema = new mongoose.Schema({
@@ -1096,6 +1089,7 @@ function normalizeUserId(value) {
 
 const publicApiRoutes = new Set([
   'POST /auth/login',
+  'POST /auth/desktop-session/refresh',
   'GET /songs',
   'GET /health',
   'GET /spotify/callback'
@@ -2244,7 +2238,7 @@ app.post('/api/auth/login', async (req, res) => {
     await user.save();
 
     res.json({
-      token: createAccessToken(user),
+      token: createAccessToken(user, jwtSecret, req.get('x-amgc-client') === 'desktop'),
       _id: user._id,
       username: user.username,
       isAdmin: user.isAdmin,
@@ -2259,6 +2253,31 @@ app.post('/api/auth/login', async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/desktop-session/refresh', async (req, res) => {
+  if (req.get('x-amgc-client') !== 'desktop') {
+    return res.status(403).json({ error: 'Esta renovación solo está disponible en la aplicación de escritorio.' });
+  }
+  const authorization = req.get('authorization') || '';
+  const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : '';
+  if (!token) return res.status(401).json({ error: 'No hay una sesión guardada para renovar.' });
+
+  try {
+    const payload = verifyDesktopTokenForRefresh(token, jwtSecret);
+    const userId = normalizeUserId(payload.sub);
+    if (!userId || !isValidObjectId(userId)) {
+      return res.status(401).json({ error: 'La sesión guardada no es válida.' });
+    }
+    const user = await User.findById(userId);
+    if (!user) return res.status(401).json({ error: 'La cuenta asociada a esta sesión ya no existe.' });
+    return res.json({ token: createAccessToken(user, jwtSecret, true) });
+  } catch (error) {
+    if (error instanceof jwt.JsonWebTokenError || error instanceof jwt.TokenExpiredError) {
+      return res.status(401).json({ error: 'La sesión guardada no es válida.' });
+    }
+    return res.status(500).json({ error: error.message });
   }
 });
 
