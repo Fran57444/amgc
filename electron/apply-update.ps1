@@ -15,11 +15,12 @@ $logPath = $null
 $progressPath = $null
 $progressScriptPath = $null
 $progressIconPath = $null
+$progressReadyPath = $null
 $progressPercent = 0
 
 function Write-UpdateLog([string]$message) {
     if ($script:logPath) {
-        Add-Content -LiteralPath $script:logPath -Value "$(Get-Date -Format o) $message" -Encoding UTF8
+        Add-Content -LiteralPath $script:logPath -Value "$(Get-Date -Format 'dd/MM/yyyy HH:mm:ss') $message" -Encoding UTF8
     }
 }
 
@@ -46,13 +47,24 @@ function Write-UpdateProgress([string]$status, [int]$progress, [string]$message)
 function Start-UpdateProgressMonitor {
     if (-not $script:progressPath -or -not $script:progressScriptPath -or -not (Test-Path -LiteralPath $script:progressScriptPath -PathType Leaf)) {
         Write-UpdateLog 'No se encontró la ventana de progreso del helper.'
-        return
+        throw 'No se encontró el monitor de progreso de la actualización.'
     }
-    $arguments = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$($script:progressScriptPath)`" -LogPath `"$($script:logPath)`" -ProgressPath `"$($script:progressPath)`" -IconPath `"$($script:progressIconPath)`""
+    $arguments = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$($script:progressScriptPath)`" -LogPath `"$($script:logPath)`" -ProgressPath `"$($script:progressPath)`" -ReadyPath `"$($script:progressReadyPath)`" -IconPath `"$($script:progressIconPath)`""
     try {
-        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -ErrorAction Stop | Out-Null
+        $monitorProcess = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru -ErrorAction Stop
+        $deadline = (Get-Date).AddSeconds(25)
+        while (-not (Test-Path -LiteralPath $script:progressReadyPath -PathType Leaf)) {
+            if (-not (Get-Process -Id $monitorProcess.Id -ErrorAction SilentlyContinue)) {
+                throw 'La ventana de progreso se cerró antes de estar lista.'
+            }
+            if ((Get-Date) -ge $deadline) {
+                throw 'La ventana de progreso no confirmó que se mostró.'
+            }
+            Start-Sleep -Milliseconds 150
+        }
     } catch {
         Write-UpdateLog "No se pudo abrir la ventana de progreso: $($_.Exception.Message)"
+        throw "No se pudo abrir la ventana de progreso: $($_.Exception.Message)"
     }
 }
 
@@ -100,6 +112,7 @@ try {
     $progressPath = Join-Path $helperDirectory 'progress.json'
     $progressScriptPath = Join-Path $helperDirectory 'update-progress-window.ps1'
     $progressIconPath = Join-Path $helperDirectory 'chaos.ico'
+    $progressReadyPath = Join-Path $helperDirectory 'progress-window.ready'
     $exePath = Join-Path $installDirectory 'AMGC.exe'
     $appArchivePath = Join-Path $installDirectory 'resources\app.asar'
     $unpackedAppPath = Join-Path $installDirectory 'resources\app'
@@ -234,7 +247,11 @@ try {
     if ($ConfigPath -and (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
         Remove-Item -LiteralPath $ConfigPath -Force
     }
-    if ($installDirectory -and (Test-Path -LiteralPath (Join-Path $installDirectory 'AMGC.exe') -PathType Leaf)) {
+    $originalProcessRunning = $false
+    if ($config -and [int]$config.processId -gt 0) {
+        $originalProcessRunning = [bool](Get-Process -Id ([int]$config.processId) -ErrorAction SilentlyContinue)
+    }
+    if (-not $originalProcessRunning -and $installDirectory -and (Test-Path -LiteralPath (Join-Path $installDirectory 'AMGC.exe') -PathType Leaf)) {
         try {
             Start-InstalledAMGC
         } catch {

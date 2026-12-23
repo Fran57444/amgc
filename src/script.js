@@ -1004,20 +1004,18 @@ export function initMusicPlayer() {
     const btnOpenFriendsPanel = document.getElementById("btn-open-friends-panel");
 
     let desktopUpdateState = null;
+    let desktopUpdateInstallStarted = false;
     const renderDesktopUpdateState = state => {
         if (!state) return;
         desktopUpdateState = state;
         const hasCurrentVersion = typeof state.currentVersion === 'string';
-        const showLatestVersion = state.updateAvailable === true
-            && hasCurrentVersion
-            && typeof state.version === 'string';
         const currentVersionLabel = hasCurrentVersion
             ? state.currentVersion.replace(/^(\d+\.\d+\.\d+)-(?=[a-z])/i, '$1')
             : '';
         if (desktopUpdateVersion) {
             desktopUpdateVersion.hidden = !hasCurrentVersion;
             desktopUpdateVersion.textContent = hasCurrentVersion
-                ? `Versión actual: ${currentVersionLabel}${showLatestVersion ? ` · Última versión: ${state.version}` : ''}`
+                ? `Versión actual: ${currentVersionLabel}`
                 : '';
         }
         if (!btnDesktopUpdate) return;
@@ -1031,7 +1029,7 @@ export function initMusicPlayer() {
             if (desktopUpdateIcon) desktopUpdateIcon.textContent = '!';
             return;
         }
-        if (!['available', 'downloading', 'downloaded'].includes(state.status)) {
+        if (!['available', 'downloading', 'downloaded', 'installing'].includes(state.status)) {
             btnDesktopUpdate.hidden = true;
             desktopUpdateDot?.classList.remove('visible');
             return;
@@ -1052,19 +1050,36 @@ export function initMusicPlayer() {
             btnDesktopUpdate.title = `Descargando actualización${versionLabel}: ${state.progress || 0}%`;
             if (desktopUpdateIcon) desktopUpdateIcon.textContent = `${state.progress || 0}%`;
         } else {
-            btnDesktopUpdate.disabled = false;
-            btnDesktopUpdate.setAttribute('aria-label', `Reiniciar para instalar actualización${versionLabel}`);
-            btnDesktopUpdate.title = state.error
-                ? `${state.error} Pulsa para reintentar la instalación.`
-                : `Reiniciar para instalar actualización${versionLabel}`;
+            btnDesktopUpdate.disabled = true;
+            btnDesktopUpdate.setAttribute('aria-label', `Instalando actualización${versionLabel}`);
+            btnDesktopUpdate.title = state.error || 'La actualización se instalará automáticamente.';
             if (desktopUpdateIcon) desktopUpdateIcon.textContent = '↻';
         }
     };
-    const onDesktopUpdateState = state => renderDesktopUpdateState(state);
+    const installDesktopUpdate = async () => {
+        if (desktopUpdateInstallStarted) return;
+        desktopUpdateInstallStarted = true;
+        if (btnDesktopUpdate) btnDesktopUpdate.disabled = true;
+        try {
+            await desktopUpdates.installUpdate();
+        } catch (error) {
+            console.error('No se pudo instalar la actualización.', error);
+            renderDesktopUpdateState({
+                ...desktopUpdateState,
+                status: 'available',
+                error: error.message || 'No se pudo iniciar la instalación.'
+            });
+        }
+    };
+    const onDesktopUpdateState = state => {
+        if (state?.status === 'downloading') desktopUpdateInstallStarted = false;
+        renderDesktopUpdateState(state);
+        if (state?.status === 'downloaded') void installDesktopUpdate();
+    };
     if (btnDesktopUpdate && desktopUpdates?.getUpdateState
         && desktopUpdates?.subscribeUpdateState) {
         desktopUpdates.subscribeUpdateState(onDesktopUpdateState);
-        desktopUpdates.getUpdateState().then(renderDesktopUpdateState).catch(error => {
+        desktopUpdates.getUpdateState().then(onDesktopUpdateState).catch(error => {
             console.error('No se pudo consultar el estado de las actualizaciones.', error);
         });
         btnDesktopUpdate.addEventListener('click', async () => {
@@ -1095,16 +1110,6 @@ export function initMusicPlayer() {
                     });
                 }
                 return;
-            }
-            if (desktopUpdateState?.status === 'downloaded') {
-                btnDesktopUpdate.disabled = true;
-                try {
-                    await desktopUpdates.installUpdate();
-                } catch (error) {
-                    console.error('No se pudo instalar la actualización.', error);
-                    btnDesktopUpdate.disabled = false;
-                    btnDesktopUpdate.title = error.message || 'No se pudo iniciar la instalación.';
-                }
             }
         });
     }

@@ -147,11 +147,24 @@ let desktopUpdateLogPath = null;
 let desktopUpdateLogWrite = Promise.resolve();
 let lastLoggedDownloadBucket = -1;
 
+function formatDesktopUpdateTimestamp(date = new Date()) {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('es-ES', {
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23'
+    }).formatToParts(date).map(({ type, value }) => [type, value]));
+    return `${parts.day}/${parts.month}/${parts.year} ${parts.hour}:${parts.minute}:${parts.second}`;
+}
+
 function writeDesktopUpdateLog(message, { reset = false } = {}) {
     if (!desktopUpdateLogPath || !message) return;
     desktopUpdateLogWrite = desktopUpdateLogWrite.then(async () => {
         if (reset) await writeFile(desktopUpdateLogPath, '', 'utf8');
-        await appendFile(desktopUpdateLogPath, `${new Date().toISOString()} ${message}\n`, 'utf8');
+        await appendFile(desktopUpdateLogPath, `${message}\n`, 'utf8');
     }).catch(error => {
         console.error('No se pudo escribir el log de actualización.', error);
     });
@@ -196,6 +209,12 @@ function createDesktopUpdateProgressWindow() {
         title: 'Actualización de AMGC',
         backgroundColor: '#050505',
         icon: progressIcon.isEmpty() ? undefined : progressIcon,
+        titleBarStyle: 'hidden',
+        titleBarOverlay: {
+            color: '#050505',
+            symbolColor: '#ededed',
+            height: 32
+        },
         autoHideMenuBar: true,
         webPreferences: {
             preload: path.join(app.getAppPath(), 'electron', 'update-progress-preload.cjs'),
@@ -235,8 +254,9 @@ function setDesktopUpdateState(nextState) {
     }
     const logMessage = getDesktopUpdateLogMessage(nextState);
     if (logMessage) {
-        desktopUpdateState.logHistory = [...desktopUpdateState.logHistory, logMessage].slice(-100);
-        writeDesktopUpdateLog(logMessage);
+        const logEntry = `${formatDesktopUpdateTimestamp()} ${logMessage}`;
+        desktopUpdateState.logHistory = [...desktopUpdateState.logHistory, logEntry].slice(-100);
+        writeDesktopUpdateLog(logEntry);
     }
     desktopUpdateState = {
         ...desktopUpdateState,
@@ -681,7 +701,7 @@ ipcMain.handle('amgc:update:install', async event => {
     } catch (error) {
         setDesktopUpdateState({
             ...desktopUpdateState,
-            status: 'downloaded',
+            status: 'available',
             error: error.message || 'No se pudo iniciar el helper de actualización.'
         });
         throw error;

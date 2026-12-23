@@ -264,6 +264,59 @@ async function spawnElevatedUpdateHelper(helperContents, helperConfig) {
     );
 }
 
+function quotePowerShellLiteral(value) {
+    return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+async function spawnDetachedUpdateHelper(helperPath, configPath) {
+    const helperArguments = [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        helperPath,
+        '-ConfigPath',
+        configPath
+    ];
+    const shellArguments = helperArguments.map(argument => `"${argument}"`).join(' ');
+    const launcherCommand = [
+        "$ErrorActionPreference = 'Stop'",
+        "$shell = New-Object -ComObject Shell.Application",
+        `$shell.ShellExecute(${quotePowerShellLiteral('powershell.exe')}, ${quotePowerShellLiteral(shellArguments)}, '', 'open', 0)`
+    ].join('; ');
+    const encodedLauncher = Buffer.from(launcherCommand, 'utf16le').toString('base64');
+    await spawnAndWaitForStart(
+        'powershell.exe',
+        ['-NoProfile', '-STA', '-NonInteractive', '-EncodedCommand', encodedLauncher],
+        { waitForExit: true }
+    );
+}
+
+async function waitForUpdateProgressWindow(readyPath, progressPath, logPath, timeoutMs = 25000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        try {
+            await readFile(readyPath, 'utf8');
+            return;
+        } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+        }
+
+        try {
+            const progressContents = (await readFile(progressPath, 'utf8')).replace(/^\uFEFF/, '');
+            const progressState = JSON.parse(progressContents);
+            if (progressState.status === 'error') {
+                throw new Error(progressState.message || 'El helper no pudo abrir la ventana de progreso.');
+            }
+        } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+        }
+        await new Promise(resolve => setTimeout(resolve, 150));
+    }
+    throw new Error(`El helper no confirmó que la ventana de progreso esté visible. Consulta el registro: ${logPath}`);
+}
+
 export function createDesktopUpdater({ app, setState, fetchImpl = fetch }) {
     let update = null;
     let archivePath = null;
@@ -388,6 +441,8 @@ export function createDesktopUpdater({ app, setState, fetchImpl = fetch }) {
                 await mkdir(helperDirectory, { recursive: true });
                 const helperPath = path.join(helperDirectory, 'apply-update.ps1');
                 const configPath = path.join(helperDirectory, 'pending-update.json');
+                const progressPath = path.join(helperDirectory, 'progress.json');
+                const progressReadyPath = path.join(helperDirectory, 'progress-window.ready');
                 const helperContents = await readFile(
                     path.join(app.getAppPath(), 'electron', 'apply-update.ps1'),
                     'utf8'
@@ -401,7 +456,8 @@ export function createDesktopUpdater({ app, setState, fetchImpl = fetch }) {
                 );
                 const progressScriptPath = path.join(helperDirectory, 'update-progress-window.ps1');
                 const progressIconPath = path.join(helperDirectory, 'chaos.ico');
-                await writeFile(progressScriptPath, progressWindowContents, { mode: 0o600 });
+                await rm(progressReadyPath, { force: true });
+                await writeFile(progressScriptPath, `\uFEFF${progressWindowContents.replace(/^\uFEFF/, '')}`, { mode: 0o600 });
                 await writeFile(progressIconPath, progressIconContents, { mode: 0o600 });
                 const helperConfig = {
                     installDirectory,
@@ -416,24 +472,19 @@ export function createDesktopUpdater({ app, setState, fetchImpl = fetch }) {
                 if (elevated) {
                     await spawnElevatedUpdateHelper(helperContents, helperConfig);
                 } else {
-                    await writeFile(helperPath, helperContents, { mode: 0o600 });
+                    await writeFile(helperPath, `\uFEFF${helperContents.replace(/^\uFEFF/, '')}`, { mode: 0o600 });
                     await writeFile(configPath, JSON.stringify(helperConfig), { mode: 0o600 });
-                    await spawnAndWaitForStart('powershell.exe', [
-                        '-NoProfile',
-                        '-NonInteractive',
-                        '-ExecutionPolicy',
-                        'Bypass',
-                        '-File',
-                        helperPath,
-                        '-ConfigPath',
-                        configPath
-                    ], { detached: true });
+                    await spawnDetachedUpdateHelper(helperPath, configPath);
                 }
+                await waitForUpdateProgressWindow(progressReadyPath, progressPath, path.join(app.getPath('userData'), 'update-helper.log'));
                 helperStarted = true;
                 report({ status: 'installing', version: update.version });
                 archivePath = null;
             } finally {
-                if (!helperStarted) installing = false;
+                if (!helperStarted) {
+                    installing = false;
+                    archivePath = null;
+                }
             }
         }
     };

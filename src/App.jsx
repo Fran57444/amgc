@@ -368,9 +368,9 @@ function App() {
         <div id="settings-panel" className="view-panel">
           <div className="view-header-bar">
             <h2>Ajustes</h2>
+            <span id="desktop-update-version" className="desktop-update-version" hidden aria-live="polite"></span>
           </div>
           <div className="settings-wrapper">
-            <p id="desktop-update-version" className="desktop-update-version" hidden aria-live="polite"></p>
             <div className="settings-section">
               <h3>Reproducción</h3>
               <div className="field-row">
