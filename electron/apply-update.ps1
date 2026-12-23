@@ -51,7 +51,8 @@ function Start-UpdateProgressMonitor {
     }
     $arguments = "-NoProfile -STA -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$($script:progressScriptPath)`" -LogPath `"$($script:logPath)`" -ProgressPath `"$($script:progressPath)`" -ReadyPath `"$($script:progressReadyPath)`" -IconPath `"$($script:progressIconPath)`""
     try {
-        $monitorProcess = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru -ErrorAction Stop
+        $monitorWorkingDirectory = Split-Path -Parent $script:progressScriptPath
+        $monitorProcess = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WorkingDirectory $monitorWorkingDirectory -WindowStyle Hidden -PassThru -ErrorAction Stop
         $deadline = (Get-Date).AddSeconds(25)
         while (-not (Test-Path -LiteralPath $script:progressReadyPath -PathType Leaf)) {
             if (-not (Get-Process -Id $monitorProcess.Id -ErrorAction SilentlyContinue)) {
@@ -131,6 +132,9 @@ try {
         throw 'La verificación del paquete descargado no es válida.'
     }
 
+    $parentDirectory = Split-Path -Parent $installDirectory
+    Set-Location -LiteralPath $parentDirectory
+
     Write-UpdateProgress 'installing' 5 "Preparando la actualización a la versión $($config.version)..."
     Start-UpdateProgressMonitor
     Write-UpdateProgress 'installing' 10 "Esperando el cierre de AMGC (PID $($config.processId))..."
@@ -159,7 +163,6 @@ try {
         throw 'La verificación del paquete descargado falló antes de instalar.'
     }
 
-    $parentDirectory = Split-Path -Parent $installDirectory
     $token = [guid]::NewGuid().ToString('N')
     $stageDirectory = Join-Path $parentDirectory ".AMGC-stage-$token"
     $backupDirectory = Join-Path $parentDirectory ".AMGC-backup-$token"
