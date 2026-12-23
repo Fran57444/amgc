@@ -1007,13 +1007,17 @@ export function initMusicPlayer() {
     const renderDesktopUpdateState = state => {
         if (!state) return;
         desktopUpdateState = state;
-        const showVersionUpdate = state.updateAvailable === true
-            && typeof state.currentVersion === 'string'
+        const hasCurrentVersion = typeof state.currentVersion === 'string';
+        const showLatestVersion = state.updateAvailable === true
+            && hasCurrentVersion
             && typeof state.version === 'string';
+        const currentVersionLabel = hasCurrentVersion
+            ? state.currentVersion.replace(/^(\d+\.\d+\.\d+)-(?=[a-z])/i, '$1')
+            : '';
         if (desktopUpdateVersion) {
-            desktopUpdateVersion.hidden = !showVersionUpdate;
-            desktopUpdateVersion.textContent = showVersionUpdate
-                ? `Versión actual: ${state.currentVersion} · Última versión: ${state.version}`
+            desktopUpdateVersion.hidden = !hasCurrentVersion;
+            desktopUpdateVersion.textContent = hasCurrentVersion
+                ? `Versión actual: ${currentVersionLabel}${showLatestVersion ? ` · Última versión: ${state.version}` : ''}`
                 : '';
         }
         if (!btnDesktopUpdate) return;
