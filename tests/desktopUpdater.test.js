@@ -28,11 +28,14 @@ function createManifest(overrides = {}) {
     return manifest;
 }
 
-test('compares stable three-part versions numerically', () => {
+test('compares stable versions numerically and orders letter suffixes after their base', () => {
     assert.equal(compareStableVersions('3.10.0', '3.9.9'), 1);
     assert.equal(compareStableVersions('3.1.4', '3.1.4'), 0);
     assert.equal(compareStableVersions('3.1.3', '3.1.4'), -1);
-    assert.throws(() => compareStableVersions('3.1.4-beta.1', '3.1.4'));
+    assert.equal(compareStableVersions('3.1.8a', '3.1.8'), 1);
+    assert.equal(compareStableVersions('3.1.8-a', '3.1.8a'), 0);
+    assert.equal(compareStableVersions('3.1.9', '3.1.8a'), 1);
+    assert.throws(() => compareStableVersions('3.1.x', '3.1.4'));
 });
 
 test('accepts a signed newer package on the configured HTTPS origin', () => {
@@ -71,17 +74,72 @@ test('does not offer an equal or older version', () => {
     }), null);
 });
 
+test('accepts the 3.1.8a release version and compares it with Electron normalized version', () => {
+    const manifest = createManifest({
+        version: '3.1.8a',
+        url: '3.1.8a/AMGC-Setup-3.1.8-a.zip'
+    });
+    const result = validateUpdateManifest(manifest, {
+        manifestUrl: 'https://updates.example.com/stable/windows-x64/latest.json',
+        publicKey,
+        currentVersion: '3.1.8'
+    });
+    assert.equal(result.version, '3.1.8a');
+    assert.equal(result.archiveUrl, 'https://updates.example.com/stable/windows-x64/3.1.8a/AMGC-Setup-3.1.8-a.zip');
+    assert.equal(validateUpdateManifest(manifest, {
+        manifestUrl: 'https://updates.example.com/stable/windows-x64/latest.json',
+        publicKey,
+        currentVersion: '3.1.8-a'
+    }), null);
+});
+
 test('accepts installed Electron apps with an unpacked resources/app directory', async () => {
     const installDirectory = await mkdtemp(path.join(tmpdir(), 'amgc-install-layout-'));
     const resourcesDirectory = path.join(installDirectory, 'resources');
-    await mkdir(path.join(resourcesDirectory, 'app'), { recursive: true });
+    const applicationPath = path.join(resourcesDirectory, 'app');
+    await mkdir(applicationPath, { recursive: true });
     const executablePath = path.join(installDirectory, 'AMGC.exe');
     await writeFile(executablePath, '');
 
     try {
         assert.equal(await resolveInstallDirectory({
-            getPath: () => executablePath
+            getPath: () => executablePath,
+            getAppPath: () => applicationPath
         }), installDirectory);
+    } finally {
+        await rm(installDirectory, { recursive: true, force: true });
+    }
+});
+
+test('accepts an ASAR app path without statting Electron virtualizes the archive', async () => {
+    const installDirectory = await mkdtemp(path.join(tmpdir(), 'amgc-install-asar-'));
+    const resourcesDirectory = path.join(installDirectory, 'resources');
+    const applicationPath = path.join(resourcesDirectory, 'app.asar');
+    const executablePath = path.join(installDirectory, 'AMGC.exe');
+    await mkdir(resourcesDirectory, { recursive: true });
+    await writeFile(applicationPath, 'asar');
+    await writeFile(executablePath, '');
+
+    try {
+        assert.equal(await resolveInstallDirectory({
+            getPath: () => executablePath,
+            getAppPath: () => applicationPath
+        }), installDirectory);
+    } finally {
+        await rm(installDirectory, { recursive: true, force: true });
+    }
+});
+
+test('rejects an Electron app path outside the executable install resources', async () => {
+    const installDirectory = await mkdtemp(path.join(tmpdir(), 'amgc-install-outside-'));
+    const executablePath = path.join(installDirectory, 'AMGC.exe');
+    await writeFile(executablePath, '');
+
+    try {
+        await assert.rejects(resolveInstallDirectory({
+            getPath: () => executablePath,
+            getAppPath: () => path.join(installDirectory, '..', 'other-app', 'resources', 'app.asar')
+        }), /paquete instalado/i);
     } finally {
         await rm(installDirectory, { recursive: true, force: true });
     }

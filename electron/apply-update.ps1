@@ -70,7 +70,7 @@ try {
     if ($archivePath.StartsWith("$installDirectory\", [StringComparison]::OrdinalIgnoreCase)) {
         throw 'El paquete descargado no puede estar dentro de la carpeta de instalación.'
     }
-    if ([string]$config.version -notmatch '^\d+\.\d+\.\d+$') {
+    if ([string]$config.version -notmatch '^\d+\.\d+\.\d+(?:-?[a-zA-Z][a-zA-Z0-9]*(?:[.-][a-zA-Z0-9]+)*)?$') {
         throw 'La versión del paquete descargado no es válida.'
     }
     if ([string]$config.sha256 -notmatch '^[a-f0-9]{64}$') {

@@ -1,6 +1,6 @@
 import { createHash, randomUUID, verify } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, readFile, realpath, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { Readable, Transform } from 'node:stream';
@@ -10,21 +10,29 @@ const updateChannel = 'stable';
 const updatePlatform = 'windows-x64';
 const maxArchiveSize = 1024 * 1024 * 1024;
 const maxManifestSize = 64 * 1024;
+const stableVersionPattern = /^\d+\.\d+\.\d+(?:-?[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*)?$/i;
 
 export function compareStableVersions(left, right) {
     const parse = version => {
-        if (typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version)) {
+        if (typeof version !== 'string' || !stableVersionPattern.test(version)) {
             throw new Error(`Versión estable no válida: ${version}`);
         }
-        return version.split('.').map(part => BigInt(part));
+        const match = /^(\d+)\.(\d+)\.(\d+)(?:-?([a-z][a-z0-9]*(?:[.-][a-z0-9]+)*))?$/i.exec(version);
+        return {
+            parts: match.slice(1, 4).map(part => BigInt(part)),
+            suffix: match[4]?.toLowerCase() || ''
+        };
     };
     const leftParts = parse(left);
     const rightParts = parse(right);
-    for (let index = 0; index < leftParts.length; index += 1) {
-        if (leftParts[index] < rightParts[index]) return -1;
-        if (leftParts[index] > rightParts[index]) return 1;
+    for (let index = 0; index < leftParts.parts.length; index += 1) {
+        if (leftParts.parts[index] < rightParts.parts[index]) return -1;
+        if (leftParts.parts[index] > rightParts.parts[index]) return 1;
     }
-    return 0;
+    if (leftParts.suffix === rightParts.suffix) return 0;
+    if (!leftParts.suffix) return -1;
+    if (!rightParts.suffix) return 1;
+    return leftParts.suffix.localeCompare(rightParts.suffix, 'en');
 }
 
 export function getManifestSigningPayload(manifest) {
@@ -50,7 +58,7 @@ export function validateUpdateManifest(manifest, {
         manifest.channel !== updateChannel
         || manifest.platform !== updatePlatform
         || typeof manifest.version !== 'string'
-        || !/^\d+\.\d+\.\d+$/.test(manifest.version)
+        || !stableVersionPattern.test(manifest.version)
         || typeof manifest.url !== 'string'
         || !/^[a-f0-9]{64}$/.test(manifest.sha256)
         || !Number.isSafeInteger(manifest.size)
@@ -181,24 +189,15 @@ export async function resolveInstallDirectory(app) {
     if (installDirectory === installRoot) {
         throw new Error('La ubicación de instalación de AMGC no es segura para actualizar.');
     }
-    const appArchive = path.join(installDirectory, 'resources', 'app.asar');
-    const unpackedApp = path.join(installDirectory, 'resources', 'app');
-    let hasAppArchive = false;
-    let hasUnpackedApp = false;
-    for (const [appPath, isValid] of [
-        [appArchive, stats => stats.isFile()],
-        [unpackedApp, stats => stats.isDirectory()]
-    ]) {
-        try {
-            if (isValid(await stat(appPath))) {
-                if (appPath === appArchive) hasAppArchive = true;
-                else hasUnpackedApp = true;
-            }
-        } catch (error) {
-            if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
-        }
-    }
-    if (!hasAppArchive && !hasUnpackedApp) {
+    const resourcesDirectory = path.join(installDirectory, 'resources');
+    const applicationPath = path.resolve(app.getAppPath());
+    const relativeApplicationPath = path.relative(resourcesDirectory, applicationPath);
+    if (
+        !relativeApplicationPath
+        || relativeApplicationPath === '..'
+        || relativeApplicationPath.startsWith(`..${path.sep}`)
+        || path.isAbsolute(relativeApplicationPath)
+    ) {
         throw new Error('No se encontró el paquete instalado de AMGC.');
     }
     return installDirectory;

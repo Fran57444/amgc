@@ -10,6 +10,7 @@ const outputDirectory = path.join(repositoryRoot, 'dist-electron');
 const uploadDirectory = path.join(outputDirectory, 'r2-upload');
 const packageJson = JSON.parse(await readFile(path.join(repositoryRoot, 'package.json'), 'utf8'));
 const version = packageJson.version;
+const archiveVersion = version.replace(/^(\d+\.\d+\.\d+)([a-z][a-z0-9]*(?:[.-][a-z0-9]+)*)$/i, '$1-$2');
 const privateKeyValue = process.env.AMGC_UPDATE_PRIVATE_KEY;
 const configuredPublicKey = process.env.AMGC_UPDATE_PUBLIC_KEY;
 
@@ -32,7 +33,7 @@ if (
 }
 
 const zipFiles = (await readdir(outputDirectory))
-    .filter(filename => filename === `AMGC-Setup-${version}.zip`);
+    .filter(filename => filename === `AMGC-Setup-${archiveVersion}.zip`);
 if (zipFiles.length !== 1) {
     throw new Error(`Se esperaba un único ZIP de AMGC para la versión ${version}; se encontraron ${zipFiles.length}.`);
 }
