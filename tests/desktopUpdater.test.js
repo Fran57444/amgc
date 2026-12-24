@@ -144,6 +144,10 @@ test('orders 3.1.8k after 3.1.8j for the updater working-directory fix', () => {
     assert.equal(compareStableVersions('3.1.8k', '3.1.8j'), 1);
 });
 
+test('orders 3.1.8l after 3.1.8k for the saved-session test release', () => {
+    assert.equal(compareStableVersions('3.1.8l', '3.1.8k'), 1);
+});
+
 test('accepts installed Electron apps with an unpacked resources/app directory', async () => {
     const installDirectory = await mkdtemp(path.join(tmpdir(), 'amgc-install-layout-'));
     const resourcesDirectory = path.join(installDirectory, 'resources');
