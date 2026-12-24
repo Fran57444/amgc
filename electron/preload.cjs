@@ -46,7 +46,7 @@ ipcRenderer.on('amgc:legacy-storage-error', (_event, message) => {
 
 contextBridge.exposeInMainWorld('amgcDesktop', {
     isDesktopApp: true,
-    getSavedAuthSession: () => requestDesktopAuthSession('amgc:auth-session:get'),
+    getSavedAuthSession: () => ipcRenderer.invoke('amgc:auth-session:get'),
     saveAuthSession: sessionData => requestDesktopAuthSession('amgc:auth-session:save', sessionData),
     clearSavedAuthSession: () => requestDesktopAuthSession('amgc:auth-session:clear'),
     startLegacyStorageMigration: () => ipcRenderer.invoke('amgc:legacy-storage-start'),

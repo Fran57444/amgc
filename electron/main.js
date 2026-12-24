@@ -47,6 +47,17 @@ const desktopDownloadKey = randomBytes(32).toString('hex');
 let mainWindow = null;
 let legacyStorageMigrationWindow = null;
 let desktopUpdateProgressWindow = null;
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (hasSingleInstanceLock) {
+    app.on('second-instance', () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+    });
+} else {
+    app.quit();
+}
 let legacyStorageMigrationFinished = false;
 let legacyStorageMigrationStarting = null;
 let legacyStorageTransferSequence = 0;
@@ -700,12 +711,11 @@ function getDesktopAuthSessionPath() {
     return path.join(app.getPath('userData'), 'desktop-auth-session.bin');
 }
 
-ipcMain.on('amgc:auth-session:get', event => {
-    replyDesktopAuthSessionRequest(
-        event,
-        () => readDesktopAuthSession(getDesktopAuthSessionPath(), safeStorage),
-        'No se pudo leer la sesión cifrada de AMGC.'
-    );
+ipcMain.handle('amgc:auth-session:get', event => {
+    if (!isTrustedSender(event)) {
+        throw new Error('Origen no autorizado para acceder a la sesión guardada.');
+    }
+    return readDesktopAuthSession(getDesktopAuthSessionPath(), safeStorage);
 });
 
 ipcMain.on('amgc:auth-session:save', (event, authSession) => {
@@ -768,6 +778,11 @@ ipcMain.handle('amgc:update:install', async event => {
     }
     await desktopUpdateLogWrite;
     app.quit();
+    const forcedExitTimer = setTimeout(() => {
+        console.error('AMGC no terminó de cerrarse para la actualización; se cierra el proceso principal.');
+        app.exit(0);
+    }, 10000);
+    forcedExitTimer.unref();
 });
 
 function scheduleDiscordRpcReconnect() {
@@ -1422,6 +1437,10 @@ function createMainWindow() {
 }
 
 app.whenReady().then(async () => {
+    if (!hasSingleInstanceLock) {
+        app.quit();
+        return;
+    }
     const frontendDirectory = path.join(app.getAppPath(), 'dist');
     await protocol.handle(localFrontendScheme, async request => {
         let requestedPath;

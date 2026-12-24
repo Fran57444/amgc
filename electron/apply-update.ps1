@@ -83,18 +83,42 @@ function Remove-GeneratedDirectory([string]$directory, [string]$expectedPrefix) 
     Remove-Item -LiteralPath $fullPath -Recurse -Force
 }
 
-function Get-ChildProcessIds([int]$parentId, [object[]]$processes) {
-    foreach ($child in @($processes | Where-Object { $_.ParentProcessId -eq $parentId })) {
-        if ([int]$child.ProcessId -ne $PID) {
-            [int]$child.ProcessId
-            Get-ChildProcessIds ([int]$child.ProcessId) $processes
-        }
-    }
-}
-
 function Start-InstalledAMGC {
     $shell = New-Object -ComObject Shell.Application
     $shell.ShellExecute($exePath, '', $installDirectory, 'open', 1)
+}
+
+function Get-RunningInstalledAMGCProcesses {
+    @(
+        Get-CimInstance Win32_Process -Filter "Name = 'AMGC.exe'" -Property ProcessId, ExecutablePath |
+            Where-Object { $_.ExecutablePath -ieq $exePath }
+    )
+}
+
+function Wait-ForInstalledAMGCToClose([int]$timeoutSeconds = 180) {
+    $deadline = (Get-Date).AddSeconds($timeoutSeconds)
+    $closeRequests = @{}
+    while ($true) {
+        $runningProcesses = @(Get-RunningInstalledAMGCProcesses)
+        if ($runningProcesses.Count -eq 0) {
+            return
+        }
+
+        foreach ($runningProcess in $runningProcesses) {
+            $processId = [int]$runningProcess.ProcessId
+            if (-not $closeRequests.ContainsKey($processId)) {
+                $process = Get-Process -Id $processId -ErrorAction SilentlyContinue
+                if ($process -and $process.MainWindowHandle -ne [IntPtr]::Zero) {
+                    [void]$process.CloseMainWindow()
+                }
+                $closeRequests[$processId] = $true
+            }
+        }
+        if ((Get-Date) -ge $deadline) {
+            throw 'AMGC no se cerró automáticamente y todavía mantiene archivos abiertos. Cierra AMGC e inténtalo de nuevo.'
+        }
+        Start-Sleep -Milliseconds 500
+    }
 }
 
 try {
@@ -133,29 +157,13 @@ try {
     }
 
     $parentDirectory = Split-Path -Parent $installDirectory
+    [Environment]::CurrentDirectory = $parentDirectory
     Set-Location -LiteralPath $parentDirectory
 
     Write-UpdateProgress 'installing' 5 "Preparando la actualización a la versión $($config.version)..."
     Start-UpdateProgressMonitor
-    Write-UpdateProgress 'installing' 10 "Esperando el cierre de AMGC (PID $($config.processId))..."
-    $processSnapshot = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId)
-    $childProcessIds = @(
-        Get-ChildProcessIds ([int]$config.processId) $processSnapshot |
-            Where-Object { $null -ne $_ -and [int]$_ -gt 0 } |
-            ForEach-Object { [int]$_ } |
-            Select-Object -Unique
-    )
-    if (Get-Process -Id ([int]$config.processId) -ErrorAction SilentlyContinue) {
-        Wait-Process -Id ([int]$config.processId) -Timeout 180 -ErrorAction Stop
-    }
-    foreach ($childProcessId in $childProcessIds) {
-        if ($null -eq $childProcessId -or [int]$childProcessId -le 0) {
-            continue
-        }
-        if (Get-Process -Id $childProcessId -ErrorAction SilentlyContinue) {
-            Wait-Process -Id $childProcessId -Timeout 180 -ErrorAction Stop
-        }
-    }
+    Write-UpdateProgress 'installing' 10 'Cerrando AMGC automáticamente para liberar los archivos...'
+    Wait-ForInstalledAMGCToClose
 
     Write-UpdateProgress 'installing' 22 'Verificando la integridad del paquete descargado...'
     $archiveHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -167,7 +175,7 @@ try {
     $stageDirectory = Join-Path $parentDirectory ".AMGC-stage-$token"
     $backupDirectory = Join-Path $parentDirectory ".AMGC-backup-$token"
     $failedDirectory = Join-Path $parentDirectory ".AMGC-failed-$token"
-    Write-UpdateProgress 'installing' 35 'Descomprimiendo la actualización...'
+    Write-UpdateProgress 'installing' 35 'Descomprimiendo la actualización. Puede tardar un par de minutos...'
     Expand-Archive -LiteralPath $archivePath -DestinationPath $stageDirectory
 
     Write-UpdateProgress 'installing' 55 'Validando los archivos de la nueva versión...'
@@ -250,11 +258,11 @@ try {
     if ($ConfigPath -and (Test-Path -LiteralPath $ConfigPath -PathType Leaf)) {
         Remove-Item -LiteralPath $ConfigPath -Force
     }
-    $originalProcessRunning = $false
-    if ($config -and [int]$config.processId -gt 0) {
-        $originalProcessRunning = [bool](Get-Process -Id ([int]$config.processId) -ErrorAction SilentlyContinue)
+    $installedProcessesStillRunning = @()
+    if ($installDirectory -and (Test-Path -LiteralPath (Join-Path $installDirectory 'AMGC.exe') -PathType Leaf)) {
+        $installedProcessesStillRunning = @(Get-RunningInstalledAMGCProcesses)
     }
-    if (-not $originalProcessRunning -and $installDirectory -and (Test-Path -LiteralPath (Join-Path $installDirectory 'AMGC.exe') -PathType Leaf)) {
+    if ($installedProcessesStillRunning.Count -eq 0 -and $installDirectory -and (Test-Path -LiteralPath (Join-Path $installDirectory 'AMGC.exe') -PathType Leaf)) {
         try {
             Start-InstalledAMGC
         } catch {

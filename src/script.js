@@ -72,26 +72,6 @@ export function initMusicPlayer() {
     const desktopSetTaskbarPlaybackState = window.amgcDesktop?.setTaskbarPlaybackState;
     const desktopUpdates = window.amgcDesktop;
     const accessTokenStorageKey = 'amgc-access-token';
-    let savedDesktopAuthSession = null;
-    if (desktopUpdates?.isDesktopApp === true && desktopUpdates?.getSavedAuthSession) {
-        try {
-            savedDesktopAuthSession = desktopUpdates.getSavedAuthSession();
-        } catch (error) {
-            console.error('No se pudo leer la sesión cifrada de este dispositivo.', error);
-        }
-    }
-    if (savedDesktopAuthSession) {
-        localStorage.setItem(accessTokenStorageKey, savedDesktopAuthSession.token);
-        let localUser = null;
-        try {
-            localUser = JSON.parse(localStorage.getItem('amgc-user') || 'null');
-        } catch (error) {
-            console.warn('El perfil local está dañado; se recuperará el perfil guardado del dispositivo.', error);
-        }
-        if (String(localUser?._id || '') !== String(savedDesktopAuthSession.user._id)) {
-            localStorage.setItem('amgc-user', JSON.stringify(savedDesktopAuthSession.user));
-        }
-    }
     const playbackDeviceStorageKey = 'amgc-playback-device-id';
     let playbackDeviceId = localStorage.getItem(playbackDeviceStorageKey);
     if (!playbackDeviceId) {
@@ -6529,198 +6509,227 @@ export function initMusicPlayer() {
         });
     }
 
-    const currentSavedUser = getStoredUser();
-
-    const cachedOfflineUser = getCachedOfflineUser();
-    const canUseDesktopSavedSession = window.amgcDesktop?.isDesktopApp === true
-        && currentSavedUser?._id
-        && accessToken;
-    if (
-        !navigator.onLine
-        && !canUseDesktopSavedSession
-        && cachedOfflineUser?._id
-        && isOfflineEnabledFor(cachedOfflineUser._id)
-    ) {
-        offlineOnly = true;
-        offlineModeEnabled = true;
-        accessToken = '';
-        setStoredUser(null);
-        if (offlineModeToggle) offlineModeToggle.checked = true;
-        if (authUsername) authUsername.value = cachedOfflineUser.username;
-        showAuthOverlay();
-        updateOfflineCacheStatus('Sin conexión. Inicia sesión con la contraseña de este dispositivo para abrir el contenido guardado.');
-    } else if (currentSavedUser && accessToken) {
-        if (authUsername) authUsername.value = currentSavedUser.username || '';
-        const isDesktopApp = window.amgcDesktop?.isDesktopApp === true;
-        const canStartFromCachedSession = isDesktopApp
-            || (navigator.onLine && isOfflineEnabledFor(currentSavedUser._id));
-        const restoreCachedSession = async () => {
-            if (!canStartFromCachedSession) return false;
-            provisionalCachedSession = true;
-            offlineOnly = true;
-            offlineModeEnabled = isOfflineEnabledFor(currentSavedUser._id);
-            setStoredUser(currentSavedUser);
-            if (offlineModeToggle) offlineModeToggle.checked = offlineModeEnabled;
-            socket.disconnect();
-            syncOfflineStatusIndicators();
-            syncAccessControls();
-            renderProfile();
-            hideAuthOverlay();
-
-            let cachedLibrary;
-            let cachedPlaylists;
+    const restoreSavedDesktopAuthSession = async () => {
+        if (
+            desktopUpdates?.isDesktopApp === true
+            && typeof desktopUpdates.getSavedAuthSession === 'function'
+        ) {
+            const startupAccessToken = accessToken;
+            const startupUserId = String(getStoredUser()?._id || '');
             try {
-                [cachedLibrary, cachedPlaylists] = await Promise.all([
-                    getOfflineLibrary(currentSavedUser._id),
-                    getOfflinePlaylists(currentSavedUser._id)
-                ]);
-            } catch (error) {
-                console.warn('No se pudo abrir la biblioteca local antes de validar la sesión.', error);
-                startOfflineRecoveryTimer();
-                updateOfflineCacheStatus('Sesión guardada en este dispositivo. Render validará la sesión cuando haya conexión.');
-                return true;
-            }
-            if (!cachedLibrary) {
-                startOfflineRecoveryTimer();
-                updateOfflineCacheStatus('Sesión guardada en este dispositivo. Render validará la sesión cuando haya conexión.');
-                return true;
-            }
-
-            playlist = Array.isArray(cachedLibrary.songs) ? cachedLibrary.songs : [];
-            musicCatalogUserId = String(currentSavedUser._id);
-            musicCatalogLoaded = true;
-            musicCatalogSignature = getMusicCatalogSignature(playlist);
-            renderAllSongs();
-            userPlaylists = cachedPlaylists?.playlists || [];
-            try {
-                await hydrateOfflineSongCovers(playlist);
-                await hydrateOfflinePlaylistCovers(userPlaylists);
-            } catch (error) {
-                console.warn('Se abrió la biblioteca local, pero no se pudieron preparar todas las carátulas.', error);
-            }
-            renderAllSongs();
-            socket.disconnect();
-            syncOfflineStatusIndicators();
-            syncAccessControls();
-            renderSidebarPlaylists();
-            renderProfile();
-            hideAuthOverlay();
-            startOfflineRecoveryTimer();
-            updateOfflineCacheStatus('Sesión guardada en este dispositivo. Render validará la sesión cuando haya conexión.');
-            return true;
-        };
-        const restoreSession = async () => {
-            if (canStartFromCachedSession) {
-                offlineOnly = true;
-                offlineModeEnabled = isOfflineEnabledFor(currentSavedUser._id);
-                if (offlineModeToggle) offlineModeToggle.checked = offlineModeEnabled;
-                await restoreCachedSession();
-                if (!provisionalCachedSession) {
-                    offlineOnly = false;
-                    offlineModeEnabled = isOfflineEnabledFor(currentSavedUser._id);
-                }
-            }
-            const authController = provisionalCachedSession ? new AbortController() : null;
-            const authTimeout = authController
-                ? setTimeout(() => authController.abort(), 15000)
-                : null;
-            try {
-                let response = await apiFetch(
-                    `${API_URL}/auth/me`,
-                    authController ? { signal: authController.signal } : {},
-                    provisionalCachedSession
-                );
-                if (response.status === 401 && isDesktopApp) {
-                    const refreshResponse = await apiFetch(
-                        `${API_URL}/auth/desktop-session/refresh`,
-                        {
-                            method: 'POST',
-                            headers: { 'X-AMGC-Client': 'desktop' }
-                        },
-                        true
-                    );
-                    if (refreshResponse.ok) {
-                        const refreshedToken = await refreshResponse.json();
-                        if (typeof refreshedToken?.token !== 'string' || !refreshedToken.token) {
-                            throw new Error('El servidor no pudo renovar la sesión guardada.');
-                        }
-                        accessToken = refreshedToken.token;
-                        localStorage.setItem(accessTokenStorageKey, accessToken);
-                        response = await apiFetch(
-                            `${API_URL}/auth/me`,
-                            authController ? { signal: authController.signal } : {},
-                            provisionalCachedSession
-                        );
+                const savedSession = await desktopUpdates.getSavedAuthSession();
+                if (
+                    savedSession
+                    && accessToken === startupAccessToken
+                    && String(getStoredUser()?._id || '') === startupUserId
+                ) {
+                    accessToken = savedSession.token;
+                    localStorage.setItem(accessTokenStorageKey, accessToken);
+                    const localUser = getStoredUser();
+                    if (String(localUser?._id || '') !== String(savedSession.user._id)) {
+                        setStoredUser(savedSession.user);
                     }
                 }
-                if (authTimeout) clearTimeout(authTimeout);
-                if (!response.ok) {
-                    throw new Error(`El servidor respondió ${response.status} al restaurar la sesión.`);
-                }
-                const restoredUser = await response.json();
-                if (String(restoredUser?._id || '') !== String(currentSavedUser._id)) {
-                    accessToken = '';
-                    desktopSavedSessionValidated = false;
-                    localStorage.removeItem(accessTokenStorageKey);
-                    setStoredUser(null);
-                    throw new Error('La sesión guardada no coincide con el perfil de este dispositivo. Inicia sesión nuevamente.');
-                }
-                desktopSavedSessionValidated = true;
-                setStoredUser(restoredUser);
-                saveDesktopAuthSession(restoredUser);
-                saveCachedOfflineUser(restoredUser);
-                isLoggingOut = false;
-                offlineOnly = false;
-                provisionalCachedSession = false;
-                offlineModeEnabled = isOfflineEnabledFor(restoredUser._id);
-                if (offlineModeToggle) offlineModeToggle.checked = offlineModeEnabled;
-                if (offlineRecoveryTimer) {
-                    clearInterval(offlineRecoveryTimer);
-                    offlineRecoveryTimer = null;
-                }
-                await syncOfflineListening();
-                syncSecretPhrasesFromUser(restoredUser);
-                await loadSecretPhrases(restoredUser);
-                renderProfile();
-                syncAccessControls();
-                if (canCurrentUser('manage_users')) void loadAdminUsers();
-                startRealtime();
-                void loadAccountData().catch(error => {
-                    console.error('No se pudieron cargar los datos de la cuenta.', error);
-                });
-                if (authTitle) authTitle.textContent = `Bienvenido, ${restoredUser.username}`;
-                hideAuthOverlay();
             } catch (error) {
-                console.error('No se pudo restaurar la sesión guardada.', error);
-                if (authTimeout) clearTimeout(authTimeout);
-                if (desktopSavedSessionValidated) return;
-                if (provisionalCachedSession && accessToken) {
-                    offlineOnly = true;
-                    syncOfflineStatusIndicators();
-                    startOfflineRecoveryTimer();
-                    updateOfflineCacheStatus(
-                        'Sesión guardada en este dispositivo. Render validará la sesión automáticamente cuando vuelva a estar disponible.'
-                    );
-                    return;
-                }
-                provisionalCachedSession = false;
-                offlineOnly = false;
-                showAuthOverlay();
-                if (authError) {
-                    setAuthError(accessToken
-                        ? 'No se pudo comprobar la sesión guardada. Revisa tu conexión e intenta ingresar nuevamente.'
-                        : 'La sesión expiró o dejó de ser válida. Inicia sesión nuevamente.');
-                }
+                console.error('No se pudo restaurar la sesión cifrada de este dispositivo.', error);
             }
-        };
-        void restoreSession();
-    } else {
-        accessToken = '';
-        provisionalCachedSession = false;
-        desktopSavedSessionValidated = false;
-        localStorage.removeItem(accessTokenStorageKey);
-        if (currentSavedUser) setStoredUser(null);
-    }
+        }
+
+        const currentSavedUser = getStoredUser();
+
+        const cachedOfflineUser = getCachedOfflineUser();
+        const canUseDesktopSavedSession = window.amgcDesktop?.isDesktopApp === true
+            && currentSavedUser?._id
+            && accessToken;
+        if (
+            !navigator.onLine
+            && !canUseDesktopSavedSession
+            && cachedOfflineUser?._id
+            && isOfflineEnabledFor(cachedOfflineUser._id)
+        ) {
+            offlineOnly = true;
+            offlineModeEnabled = true;
+            accessToken = '';
+            setStoredUser(null);
+            if (offlineModeToggle) offlineModeToggle.checked = true;
+            if (authUsername) authUsername.value = cachedOfflineUser.username;
+            showAuthOverlay();
+            updateOfflineCacheStatus('Sin conexión. Inicia sesión con la contraseña de este dispositivo para abrir el contenido guardado.');
+        } else if (currentSavedUser && accessToken) {
+            if (authUsername) authUsername.value = currentSavedUser.username || '';
+            const isDesktopApp = window.amgcDesktop?.isDesktopApp === true;
+            const canStartFromCachedSession = isDesktopApp
+                || (navigator.onLine && isOfflineEnabledFor(currentSavedUser._id));
+            const restoreCachedSession = async () => {
+                if (!canStartFromCachedSession) return false;
+                provisionalCachedSession = true;
+                offlineOnly = true;
+                offlineModeEnabled = isOfflineEnabledFor(currentSavedUser._id);
+                setStoredUser(currentSavedUser);
+                if (offlineModeToggle) offlineModeToggle.checked = offlineModeEnabled;
+                socket.disconnect();
+                syncOfflineStatusIndicators();
+                syncAccessControls();
+                renderProfile();
+                hideAuthOverlay();
+
+                let cachedLibrary;
+                let cachedPlaylists;
+                try {
+                    [cachedLibrary, cachedPlaylists] = await Promise.all([
+                        getOfflineLibrary(currentSavedUser._id),
+                        getOfflinePlaylists(currentSavedUser._id)
+                    ]);
+                } catch (error) {
+                    console.warn('No se pudo abrir la biblioteca local antes de validar la sesión.', error);
+                    startOfflineRecoveryTimer();
+                    updateOfflineCacheStatus('Sesión guardada en este dispositivo. Render validará la sesión cuando haya conexión.');
+                    return true;
+                }
+                if (!cachedLibrary) {
+                    startOfflineRecoveryTimer();
+                    updateOfflineCacheStatus('Sesión guardada en este dispositivo. Render validará la sesión cuando haya conexión.');
+                    return true;
+                }
+
+                playlist = Array.isArray(cachedLibrary.songs) ? cachedLibrary.songs : [];
+                musicCatalogUserId = String(currentSavedUser._id);
+                musicCatalogLoaded = true;
+                musicCatalogSignature = getMusicCatalogSignature(playlist);
+                renderAllSongs();
+                userPlaylists = cachedPlaylists?.playlists || [];
+                try {
+                    await hydrateOfflineSongCovers(playlist);
+                    await hydrateOfflinePlaylistCovers(userPlaylists);
+                } catch (error) {
+                    console.warn('Se abrió la biblioteca local, pero no se pudieron preparar todas las carátulas.', error);
+                }
+                renderAllSongs();
+                socket.disconnect();
+                syncOfflineStatusIndicators();
+                syncAccessControls();
+                renderSidebarPlaylists();
+                renderProfile();
+                hideAuthOverlay();
+                startOfflineRecoveryTimer();
+                updateOfflineCacheStatus('Sesión guardada en este dispositivo. Render validará la sesión cuando haya conexión.');
+                return true;
+            };
+            const restoreSession = async () => {
+                if (canStartFromCachedSession) {
+                    offlineOnly = true;
+                    offlineModeEnabled = isOfflineEnabledFor(currentSavedUser._id);
+                    if (offlineModeToggle) offlineModeToggle.checked = offlineModeEnabled;
+                    await restoreCachedSession();
+                    if (!provisionalCachedSession) {
+                        offlineOnly = false;
+                        offlineModeEnabled = isOfflineEnabledFor(currentSavedUser._id);
+                    }
+                }
+                const authController = provisionalCachedSession ? new AbortController() : null;
+                const authTimeout = authController
+                    ? setTimeout(() => authController.abort(), 15000)
+                    : null;
+                try {
+                    let response = await apiFetch(
+                        `${API_URL}/auth/me`,
+                        authController ? { signal: authController.signal } : {},
+                        provisionalCachedSession
+                    );
+                    if (response.status === 401 && isDesktopApp) {
+                        const refreshResponse = await apiFetch(
+                            `${API_URL}/auth/desktop-session/refresh`,
+                            {
+                                method: 'POST',
+                                headers: { 'X-AMGC-Client': 'desktop' }
+                            },
+                            true
+                        );
+                        if (refreshResponse.ok) {
+                            const refreshedToken = await refreshResponse.json();
+                            if (typeof refreshedToken?.token !== 'string' || !refreshedToken.token) {
+                                throw new Error('El servidor no pudo renovar la sesión guardada.');
+                            }
+                            accessToken = refreshedToken.token;
+                            localStorage.setItem(accessTokenStorageKey, accessToken);
+                            response = await apiFetch(
+                                `${API_URL}/auth/me`,
+                                authController ? { signal: authController.signal } : {},
+                                provisionalCachedSession
+                            );
+                        }
+                    }
+                    if (authTimeout) clearTimeout(authTimeout);
+                    if (!response.ok) {
+                        throw new Error(`El servidor respondió ${response.status} al restaurar la sesión.`);
+                    }
+                    const restoredUser = await response.json();
+                    if (String(restoredUser?._id || '') !== String(currentSavedUser._id)) {
+                        accessToken = '';
+                        desktopSavedSessionValidated = false;
+                        localStorage.removeItem(accessTokenStorageKey);
+                        setStoredUser(null);
+                        throw new Error('La sesión guardada no coincide con el perfil de este dispositivo. Inicia sesión nuevamente.');
+                    }
+                    desktopSavedSessionValidated = true;
+                    setStoredUser(restoredUser);
+                    saveDesktopAuthSession(restoredUser);
+                    saveCachedOfflineUser(restoredUser);
+                    isLoggingOut = false;
+                    offlineOnly = false;
+                    provisionalCachedSession = false;
+                    offlineModeEnabled = isOfflineEnabledFor(restoredUser._id);
+                    if (offlineModeToggle) offlineModeToggle.checked = offlineModeEnabled;
+                    if (offlineRecoveryTimer) {
+                        clearInterval(offlineRecoveryTimer);
+                        offlineRecoveryTimer = null;
+                    }
+                    await syncOfflineListening();
+                    syncSecretPhrasesFromUser(restoredUser);
+                    await loadSecretPhrases(restoredUser);
+                    renderProfile();
+                    syncAccessControls();
+                    if (canCurrentUser('manage_users')) void loadAdminUsers();
+                    startRealtime();
+                    void loadAccountData().catch(error => {
+                        console.error('No se pudieron cargar los datos de la cuenta.', error);
+                    });
+                    if (authTitle) authTitle.textContent = `Bienvenido, ${restoredUser.username}`;
+                    hideAuthOverlay();
+                } catch (error) {
+                    console.error('No se pudo restaurar la sesión guardada.', error);
+                    if (authTimeout) clearTimeout(authTimeout);
+                    if (desktopSavedSessionValidated) return;
+                    if (provisionalCachedSession && accessToken) {
+                        offlineOnly = true;
+                        syncOfflineStatusIndicators();
+                        startOfflineRecoveryTimer();
+                        updateOfflineCacheStatus(
+                            'Sesión guardada en este dispositivo. Render validará la sesión automáticamente cuando vuelva a estar disponible.'
+                        );
+                        return;
+                    }
+                    provisionalCachedSession = false;
+                    offlineOnly = false;
+                    showAuthOverlay();
+                    if (authError) {
+                        setAuthError(accessToken
+                            ? 'No se pudo comprobar la sesión guardada. Revisa tu conexión e intenta ingresar nuevamente.'
+                            : 'La sesión expiró o dejó de ser válida. Inicia sesión nuevamente.');
+                    }
+                }
+            };
+            void restoreSession();
+        } else {
+            accessToken = '';
+            provisionalCachedSession = false;
+            desktopSavedSessionValidated = false;
+            localStorage.removeItem(accessTokenStorageKey);
+            if (currentSavedUser) setStoredUser(null);
+        }
+
+    };
+    void restoreSavedDesktopAuthSession();
 
     if (btnLogoutSettings) {
         btnLogoutSettings.addEventListener('click', () => {

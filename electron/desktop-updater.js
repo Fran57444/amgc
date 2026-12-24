@@ -253,7 +253,8 @@ async function spawnElevatedUpdateHelper(helperContents, helperConfig) {
         '& $scriptBlock -ConfigJson $config'
     ].join('; ');
     const encodedElevatedCommand = Buffer.from(elevatedCommand, 'utf16le').toString('base64');
-    const launcherCommand = `try { Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','${encodedElevatedCommand}') -Verb RunAs -ErrorAction Stop | Out-Null; exit 0 } catch { exit 1 }`;
+    const workingDirectory = quotePowerShellLiteral(helperConfig.userDataDirectory);
+    const launcherCommand = `try { Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','${encodedElevatedCommand}') -WorkingDirectory ${workingDirectory} -Verb RunAs -ErrorAction Stop | Out-Null; exit 0 } catch { exit 1 }`;
     if (launcherCommand.length > 30000) {
         throw new Error('El helper de actualización excede el límite seguro de comandos de Windows.');
     }
@@ -283,7 +284,7 @@ async function spawnDetachedUpdateHelper(helperPath, configPath) {
     const launcherCommand = [
         "$ErrorActionPreference = 'Stop'",
         "$shell = New-Object -ComObject Shell.Application",
-        `$shell.ShellExecute(${quotePowerShellLiteral('powershell.exe')}, ${quotePowerShellLiteral(shellArguments)}, '', 'open', 0)`
+        `$shell.ShellExecute(${quotePowerShellLiteral('powershell.exe')}, ${quotePowerShellLiteral(shellArguments)}, ${quotePowerShellLiteral(path.dirname(helperPath))}, 'open', 0)`
     ].join('; ');
     const encodedLauncher = Buffer.from(launcherCommand, 'utf16le').toString('base64');
     await spawnAndWaitForStart(
