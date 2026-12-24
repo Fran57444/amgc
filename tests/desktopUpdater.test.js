@@ -128,6 +128,10 @@ test('orders 3.1.8g after 3.1.8f for the install-directory lock fix', () => {
     assert.equal(compareStableVersions('3.1.8g', '3.1.8f'), 1);
 });
 
+test('orders 3.1.8h after 3.1.8g for the persistent desktop session fix', () => {
+    assert.equal(compareStableVersions('3.1.8h', '3.1.8g'), 1);
+});
+
 test('accepts installed Electron apps with an unpacked resources/app directory', async () => {
     const installDirectory = await mkdtemp(path.join(tmpdir(), 'amgc-install-layout-'));
     const resourcesDirectory = path.join(installDirectory, 'resources');

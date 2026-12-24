@@ -1,7 +1,12 @@
-import { app, BrowserWindow, ipcMain, nativeImage, net, protocol, session, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, nativeImage, net, protocol, safeStorage, session, shell } from 'electron';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { appendFile as appendFileCallback, createWriteStream, openAsBlob, readFileSync } from 'node:fs';
+import {
+    appendFile as appendFileCallback,
+    createWriteStream,
+    openAsBlob,
+    readFileSync
+} from 'node:fs';
 import { appendFile, mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
 import path from 'node:path';
@@ -10,6 +15,11 @@ import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import dotenv from 'dotenv';
 import DiscordRPC from 'discord-rpc';
+import {
+    clearDesktopAuthSession,
+    readDesktopAuthSession,
+    writeDesktopAuthSession
+} from './desktop-auth-session.js';
 import { createDesktopUpdater } from './desktop-updater.js';
 
 const localFrontendScheme = 'amgc';
@@ -668,6 +678,56 @@ ipcMain.on('amgc:taskbar-playback-state', (event, isPlaying) => {
     if (!isTrustedSender(event) || typeof isPlaying !== 'boolean') return;
     const window = BrowserWindow.fromWebContents(event.sender);
     if (window) updateTaskbarButtons(window, isPlaying);
+});
+
+function replyDesktopAuthSessionRequest(event, operation, errorMessage) {
+    if (!isTrustedSender(event)) {
+        event.returnValue = { success: false, error: 'Origen no autorizado para acceder a la sesión guardada.' };
+        return;
+    }
+    try {
+        event.returnValue = { success: true, value: operation() };
+    } catch (error) {
+        console.error(errorMessage, error);
+        event.returnValue = {
+            success: false,
+            error: error.message || 'No se pudo actualizar la sesión guardada.'
+        };
+    }
+}
+
+function getDesktopAuthSessionPath() {
+    return path.join(app.getPath('userData'), 'desktop-auth-session.bin');
+}
+
+ipcMain.on('amgc:auth-session:get', event => {
+    replyDesktopAuthSessionRequest(
+        event,
+        () => readDesktopAuthSession(getDesktopAuthSessionPath(), safeStorage),
+        'No se pudo leer la sesión cifrada de AMGC.'
+    );
+});
+
+ipcMain.on('amgc:auth-session:save', (event, authSession) => {
+    replyDesktopAuthSessionRequest(
+        event,
+        () => {
+            writeDesktopAuthSession(getDesktopAuthSessionPath(), safeStorage, authSession);
+            return true;
+        },
+        'No se pudo guardar la sesión cifrada de AMGC.'
+    );
+});
+
+ipcMain.on('amgc:auth-session:clear', event => {
+    replyDesktopAuthSessionRequest(
+        event,
+        () => {
+            clearDesktopAuthSession(getDesktopAuthSessionPath());
+            return true;
+        },
+        'No se pudo borrar la sesión cifrada de AMGC.'
+    );
 });
 
 ipcMain.handle('amgc:update:get-state', event => {

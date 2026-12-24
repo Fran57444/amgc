@@ -11,6 +11,14 @@ let taskbarControlCallback = null;
 let legacyStorageCallback = null;
 const queuedLegacyStorageMessages = [];
 
+function requestDesktopAuthSession(channel, sessionData) {
+    const response = ipcRenderer.sendSync(channel, sessionData);
+    if (!response?.success) {
+        throw new Error(response?.error || 'No se pudo acceder a la sesión guardada.');
+    }
+    return response.value;
+}
+
 async function handleLegacyStorageMessage(message) {
     if (!legacyStorageCallback) {
         queuedLegacyStorageMessages.push(message);
@@ -38,6 +46,9 @@ ipcRenderer.on('amgc:legacy-storage-error', (_event, message) => {
 
 contextBridge.exposeInMainWorld('amgcDesktop', {
     isDesktopApp: true,
+    getSavedAuthSession: () => requestDesktopAuthSession('amgc:auth-session:get'),
+    saveAuthSession: sessionData => requestDesktopAuthSession('amgc:auth-session:save', sessionData),
+    clearSavedAuthSession: () => requestDesktopAuthSession('amgc:auth-session:clear'),
     startLegacyStorageMigration: () => ipcRenderer.invoke('amgc:legacy-storage-start'),
     subscribeLegacyStorageMigration: callback => {
         legacyStorageCallback = callback;

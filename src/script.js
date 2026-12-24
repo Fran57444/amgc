@@ -72,6 +72,26 @@ export function initMusicPlayer() {
     const desktopSetTaskbarPlaybackState = window.amgcDesktop?.setTaskbarPlaybackState;
     const desktopUpdates = window.amgcDesktop;
     const accessTokenStorageKey = 'amgc-access-token';
+    let savedDesktopAuthSession = null;
+    if (desktopUpdates?.isDesktopApp === true && desktopUpdates?.getSavedAuthSession) {
+        try {
+            savedDesktopAuthSession = desktopUpdates.getSavedAuthSession();
+        } catch (error) {
+            console.error('No se pudo leer la sesión cifrada de este dispositivo.', error);
+        }
+    }
+    if (savedDesktopAuthSession) {
+        localStorage.setItem(accessTokenStorageKey, savedDesktopAuthSession.token);
+        let localUser = null;
+        try {
+            localUser = JSON.parse(localStorage.getItem('amgc-user') || 'null');
+        } catch (error) {
+            console.warn('El perfil local está dañado; se recuperará el perfil guardado del dispositivo.', error);
+        }
+        if (String(localUser?._id || '') !== String(savedDesktopAuthSession.user._id)) {
+            localStorage.setItem('amgc-user', JSON.stringify(savedDesktopAuthSession.user));
+        }
+    }
     const playbackDeviceStorageKey = 'amgc-playback-device-id';
     let playbackDeviceId = localStorage.getItem(playbackDeviceStorageKey);
     if (!playbackDeviceId) {
@@ -590,6 +610,7 @@ export function initMusicPlayer() {
             desktopSavedSessionValidated = true;
             const updatedUser = { ...(getStoredUser() || refreshedUser), ...refreshedUser };
             setStoredUser(updatedUser);
+            saveDesktopAuthSession(updatedUser);
             saveCachedOfflineUser(updatedUser);
             offlineOnly = false;
             provisionalCachedSession = false;
@@ -2226,6 +2247,34 @@ export function initMusicPlayer() {
         }
     };
 
+    const saveDesktopAuthSession = user => {
+        if (
+            desktopUpdates?.isDesktopApp !== true
+            || typeof desktopUpdates.saveAuthSession !== 'function'
+            || !accessToken
+            || !user?._id
+        ) return;
+        try {
+            desktopUpdates.saveAuthSession({ token: accessToken, user });
+        } catch (error) {
+            console.error('No se pudo guardar la sesión para el próximo inicio.', error);
+            showToast('No se pudo guardar la sesión en este dispositivo. Revisa el espacio disponible.', true);
+        }
+    };
+
+    const clearDesktopAuthSession = () => {
+        if (
+            desktopUpdates?.isDesktopApp !== true
+            || typeof desktopUpdates.clearSavedAuthSession !== 'function'
+        ) return;
+        try {
+            desktopUpdates.clearSavedAuthSession();
+        } catch (error) {
+            console.error('No se pudo borrar la sesión guardada de este dispositivo.', error);
+            showToast('No se pudo borrar completamente la sesión de este dispositivo.', true);
+        }
+    };
+
     const getCachedOfflineUser = () => {
         try {
             const record = JSON.parse(localStorage.getItem('amgc-offline-user') || 'null');
@@ -2403,6 +2452,7 @@ export function initMusicPlayer() {
     const setStoredUser = (user) => {
         if (!user) {
             localStorage.removeItem('amgc-user');
+            clearDesktopAuthSession();
             secretPhrasesRequestSequence += 1;
             syncSecretPhrasesFromUser(null);
             syncDiscordImageTextFromUser(null);
@@ -6617,6 +6667,7 @@ export function initMusicPlayer() {
                 }
                 desktopSavedSessionValidated = true;
                 setStoredUser(restoredUser);
+                saveDesktopAuthSession(restoredUser);
                 saveCachedOfflineUser(restoredUser);
                 isLoggingOut = false;
                 offlineOnly = false;
@@ -6782,6 +6833,7 @@ export function initMusicPlayer() {
                 accessToken = result.token;
                 desktopSavedSessionValidated = true;
                 setStoredUser(userPayload);
+                saveDesktopAuthSession(userPayload);
                 void loadSpotifyStatus();
                 saveCachedOfflineUser(userPayload);
                 try {
