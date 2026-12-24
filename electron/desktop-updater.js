@@ -1,6 +1,6 @@
 import { createHash, randomUUID, verify } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { mkdir, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { Readable, Transform } from 'node:stream';
@@ -318,6 +318,20 @@ async function waitForUpdateProgressWindow(readyPath, progressPath, logPath, tim
     throw new Error(`El helper no confirmó que la ventana de progreso esté visible. Consulta el registro: ${logPath}`);
 }
 
+export async function prepareUpdateAttempt(progressPath, readyPath, logPath) {
+    const previousLogPath = `${logPath}.previous`;
+    await rm(previousLogPath, { force: true });
+    try {
+        await rename(logPath, previousLogPath);
+    } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+    }
+    await Promise.all([
+        rm(progressPath, { force: true }),
+        rm(readyPath, { force: true })
+    ]);
+}
+
 export function createDesktopUpdater({ app, setState, fetchImpl = fetch }) {
     let update = null;
     let archivePath = null;
@@ -444,6 +458,8 @@ export function createDesktopUpdater({ app, setState, fetchImpl = fetch }) {
                 const configPath = path.join(helperDirectory, 'pending-update.json');
                 const progressPath = path.join(helperDirectory, 'progress.json');
                 const progressReadyPath = path.join(helperDirectory, 'progress-window.ready');
+                const logPath = path.join(app.getPath('userData'), 'update-helper.log');
+                await prepareUpdateAttempt(progressPath, progressReadyPath, logPath);
                 const helperContents = await readFile(
                     path.join(app.getAppPath(), 'electron', 'apply-update.ps1'),
                     'utf8'
@@ -477,7 +493,7 @@ export function createDesktopUpdater({ app, setState, fetchImpl = fetch }) {
                     await writeFile(configPath, JSON.stringify(helperConfig), { mode: 0o600 });
                     await spawnDetachedUpdateHelper(helperPath, configPath);
                 }
-                await waitForUpdateProgressWindow(progressReadyPath, progressPath, path.join(app.getPath('userData'), 'update-helper.log'));
+                await waitForUpdateProgressWindow(progressReadyPath, progressPath, logPath);
                 helperStarted = true;
                 report({ status: 'installing', version: update.version });
                 archivePath = null;

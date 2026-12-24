@@ -767,6 +767,7 @@ ipcMain.handle('amgc:update:install', async event => {
         throw new Error('La actualización aún no está lista para instalarse.');
     }
     try {
+        await desktopUpdateLogWrite;
         await desktopUpdater.installUpdate();
     } catch (error) {
         setDesktopUpdateState({

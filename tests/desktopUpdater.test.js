@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -8,6 +8,7 @@ import {
     compareStableVersions,
     createDesktopUpdater,
     getManifestSigningPayload,
+    prepareUpdateAttempt,
     resolveInstallDirectory,
     validateUpdateManifest
 } from '../electron/desktop-updater.js';
@@ -36,6 +37,28 @@ test('compares stable versions numerically and orders letter suffixes after thei
     assert.equal(compareStableVersions('3.1.8-a', '3.1.8a'), 0);
     assert.equal(compareStableVersions('3.1.9', '3.1.8a'), 1);
     assert.throws(() => compareStableVersions('3.1.x', '3.1.4'));
+});
+
+test('clears stale updater progress and preserves the previous attempt log', async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), 'amgc-update-attempt-'));
+    const progressPath = path.join(directory, 'progress.json');
+    const readyPath = path.join(directory, 'progress-window.ready');
+    const logPath = path.join(directory, 'update-helper.log');
+    await Promise.all([
+        writeFile(progressPath, JSON.stringify({ status: 'error', message: 'Old failure' })),
+        writeFile(readyPath, 'old attempt'),
+        writeFile(logPath, 'Old failure')
+    ]);
+
+    try {
+        await prepareUpdateAttempt(progressPath, readyPath, logPath);
+        await assert.rejects(readFile(progressPath), { code: 'ENOENT' });
+        await assert.rejects(readFile(readyPath), { code: 'ENOENT' });
+        assert.equal(await readFile(`${logPath}.previous`, 'utf8'), 'Old failure');
+        await assert.rejects(readFile(logPath), { code: 'ENOENT' });
+    } finally {
+        await rm(directory, { recursive: true, force: true });
+    }
 });
 
 test('accepts a signed newer package on the configured HTTPS origin', () => {
@@ -146,6 +169,10 @@ test('orders 3.1.8k after 3.1.8j for the updater working-directory fix', () => {
 
 test('orders 3.1.8l after 3.1.8k for the saved-session test release', () => {
     assert.equal(compareStableVersions('3.1.8l', '3.1.8k'), 1);
+});
+
+test('orders 3.1.8m after 3.1.8l for the clean update handoff fix', () => {
+    assert.equal(compareStableVersions('3.1.8m', '3.1.8l'), 1);
 });
 
 test('accepts installed Electron apps with an unpacked resources/app directory', async () => {
