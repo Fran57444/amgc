@@ -136,6 +136,10 @@ test('orders 3.1.8i after 3.1.8h for the persistent desktop session release', ()
     assert.equal(compareStableVersions('3.1.8i', '3.1.8h'), 1);
 });
 
+test('orders 3.1.8j after 3.1.8i for the next updater test release', () => {
+    assert.equal(compareStableVersions('3.1.8j', '3.1.8i'), 1);
+});
+
 test('accepts installed Electron apps with an unpacked resources/app directory', async () => {
     const installDirectory = await mkdtemp(path.join(tmpdir(), 'amgc-install-layout-'));
     const resourcesDirectory = path.join(installDirectory, 'resources');
