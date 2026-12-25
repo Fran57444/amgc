@@ -1,7 +1,7 @@
 {
   "name": "amiraclegrowingconstantly",
   "private": true,
-  "version": "3.1.9a",
+  "version": "3.1.9b",
   "type": "module",
   "main": "electron/main.js",
   "scripts": {
