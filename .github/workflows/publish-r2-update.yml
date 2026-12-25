@@ -22,6 +22,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Verify release tag
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $packageVersion = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          $expectedTag = "v$packageVersion"
+          if ($env:GITHUB_REF_NAME -ne $expectedTag) {
+            throw "La etiqueta $env:GITHUB_REF_NAME debe coincidir con $expectedTag."
+          }
       - run: npm ci
       - name: Build and sign update
         run: npm run desktop:publish-r2
