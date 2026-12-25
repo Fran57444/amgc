@@ -3,6 +3,7 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 export function isTransientRequestError(error) {
   const status = Number(error?.status);
   return error?.name === 'NetworkError'
+    || error?.name === 'TimeoutError'
     || status === 408
     || status === 425
     || status === 429

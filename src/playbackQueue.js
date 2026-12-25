@@ -2,6 +2,15 @@ export function getQueueScrollTop({ manualClick = false, previousScrollTop = 0 }
   return manualClick ? 0 : Math.max(0, Number(previousScrollTop) || 0);
 }
 
+export function getShuffleCandidates(queue, currentTrackId) {
+  if (!Array.isArray(queue)) return [];
+  const normalizedCurrentTrackId = String(currentTrackId || '');
+  return queue
+    .map((track, index) => ({ track, index }))
+    .filter(({ track }) => String(track?._id || track?.id || '') !== normalizedCurrentTrackId)
+    .map(({ index }) => index);
+}
+
 export function getSkippedQueueIndices(queueIndices, selectedTrackIndex) {
   if (!Array.isArray(queueIndices) || !Number.isInteger(selectedTrackIndex)) return [];
   const selectedPosition = queueIndices.indexOf(selectedTrackIndex);
@@ -154,6 +163,16 @@ export function getQueueIndicesWithWrap(queueIndices, currentIndex) {
   return upcomingIndices.length
     ? upcomingIndices
     : queueIndices.filter(index => index !== currentIndex);
+}
+
+export function getSequentialQueueIndices(queueLength, currentIndex) {
+  if (!Number.isSafeInteger(queueLength) || queueLength < 0
+    || !Number.isSafeInteger(currentIndex) || currentIndex < -1) return [];
+  if (currentIndex < 0 || currentIndex >= queueLength) return [];
+  return Array.from(
+    { length: Math.max(0, queueLength - currentIndex - 1) },
+    (_, offset) => currentIndex + offset + 1
+  );
 }
 
 export function removeQueuedTrackIds(queueIds, consumedTrackIds) {

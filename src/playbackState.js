@@ -1,6 +1,7 @@
 export const PLAYBACK_TRANSFER_TIMEOUT_MS = 120000;
 export const PLAYBACK_TRANSFER_CLIENT_TIMEOUT_MS = 140000;
 export const PLAYBACK_TRANSFER_AUDIO_TIMEOUT_MS = 60000;
+export const PLAYBACK_CONTROL_TRACK_TIMEOUT_MS = 15000;
 export const PLAYBACK_TRANSFER_LOCK_MAX_AGE_MS = PLAYBACK_TRANSFER_TIMEOUT_MS + 30000;
 
 export function isPlaybackTransferLockExpired(startedAt, now = Date.now()) {

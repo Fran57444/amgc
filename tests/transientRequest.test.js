@@ -40,6 +40,7 @@ test('does not retry writes or permanent client errors', async () => {
 
 test('classifies network and server failures without retrying cancellations', () => {
   assert.equal(isTransientRequestError({ name: 'NetworkError' }), true);
+  assert.equal(isTransientRequestError({ name: 'TimeoutError' }), true);
   assert.equal(isTransientRequestError({ status: 503 }), true);
   assert.equal(isTransientRequestError({ name: 'AbortError' }), false);
   assert.equal(isTransientRequestError({ status: 401 }), false);

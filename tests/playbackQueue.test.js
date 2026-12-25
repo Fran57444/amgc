@@ -6,6 +6,8 @@ import {
   applyAccountQueueAdvance,
   createPlaybackNavigationQueue,
   getQueueAdvanceCount,
+  getShuffleCandidates,
+  getSequentialQueueIndices,
   getQueueIndicesWithWrap,
   getQueueScrollTop,
   getSkippedQueueIndices,
@@ -77,6 +79,24 @@ test('selectUpcomingQueueItem rejects invalid indexes', () => {
   assert.equal(selectUpcomingQueueItem(['track'], -1), null);
   assert.equal(selectUpcomingQueueItem(['track'], 1), null);
   assert.equal(selectUpcomingQueueItem([], 0), null);
+});
+
+test('shuffle candidates include the full source queue except the current track', () => {
+  const queue = [
+    { _id: 'first' },
+    { _id: 'current' },
+    { _id: 'third' },
+    { _id: 'fourth' }
+  ];
+  assert.deepEqual(getShuffleCandidates(queue, 'current'), [0, 2, 3]);
+  assert.deepEqual(getShuffleCandidates(queue, 'missing'), [0, 1, 2, 3]);
+  assert.deepEqual(getShuffleCandidates(null, 'current'), []);
+});
+
+test('sequential GENERAL queue rendering does not restart at the catalog beginning', () => {
+  assert.deepEqual(getSequentialQueueIndices(10, 6), [7, 8, 9]);
+  assert.deepEqual(getSequentialQueueIndices(10, 9), []);
+  assert.deepEqual(getSequentialQueueIndices(10, -1), []);
 });
 
 test('account queue snapshots resolve the same current, source, and upcoming tracks atomically', () => {

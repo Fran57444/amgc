@@ -1,8 +1,14 @@
 export function startRenderWakeupMonitor(apiUrl, {
     enabled = true,
-    requireHealthyStatus = false
+    requireHealthyStatus = false,
+    retryOnFailure = true,
+    healthCheckTimeoutMs = 12000,
+    readinessTimeoutMs = 0,
+    popupMode = 'status'
 } = {}) {
     const inactiveMonitor = {
+        checkNow: () => Promise.resolve(true),
+        markUnavailable() {},
         stop() {},
         waitUntilReady: () => Promise.resolve(true)
     };
@@ -10,13 +16,16 @@ export function startRenderWakeupMonitor(apiUrl, {
 
     const popup = document.getElementById('render-wakeup-popup');
     const title = document.getElementById('render-wakeup-popup-title');
-    if (!popup || !title) return inactiveMonitor;
+    if (!popup || (popupMode !== 'spinnerOnly' && !title)) return inactiveMonitor;
+    const spinnerOnly = popupMode === 'spinnerOnly';
+    if (spinnerOnly) popup.classList.add('spinner-only');
 
     const apiBase = new URL(apiUrl, window.location.href);
     if (['localhost', '127.0.0.1'].includes(apiBase.hostname)) return inactiveMonitor;
     const healthUrl = new URL('/healthz', apiBase).href;
     let stopped = false;
     let ready = false;
+    let unavailable = false;
     let inFlightController = null;
     let slowTimer = null;
     let timeoutTimer = null;
@@ -31,7 +40,7 @@ export function startRenderWakeupMonitor(apiUrl, {
     const show = nextTitle => {
         if (hideTimer !== null) clearTimeout(hideTimer);
         hideTimer = null;
-        title.textContent = nextTitle;
+        if (title) title.textContent = nextTitle;
         popup.hidden = false;
         popup.classList.remove('error');
         popup.classList.add('active');
@@ -51,20 +60,47 @@ export function startRenderWakeupMonitor(apiUrl, {
             void checkHealth();
         }, delay);
     };
+    const markUnavailable = () => {
+        ready = false;
+        unavailable = true;
+        if (retryTimer !== null) clearTimeout(retryTimer);
+        retryTimer = null;
+        inFlightController?.abort();
+        if (title) title.textContent = 'Conexión inestable. Puedes reintentar o usar el modo offline.';
+        if (spinnerOnly) hide();
+        else {
+            popup.hidden = false;
+            popup.classList.add('active', 'error');
+        }
+        resolveWaiters(false);
+    };
+    const handleUnhealthyResponse = (message, retryDelay) => {
+        if (spinnerOnly) hide();
+        else show(message);
+        if (retryOnFailure) {
+            scheduleRetry(retryDelay);
+        } else {
+            unavailable = true;
+            if (!spinnerOnly) popup.classList.add('error');
+            resolveWaiters(false);
+        }
+    };
     const checkHealth = async () => {
         if (stopped || ready || inFlightController) return;
         if (!navigator.onLine) {
+            unavailable = true;
             hide();
             resolveWaiters(false);
             return;
         }
 
+        unavailable = false;
         const controller = new AbortController();
         inFlightController = controller;
         slowTimer = setTimeout(() => {
-            show('Conectando con Render…');
+            show(spinnerOnly ? '' : 'Conectando con Render…');
         }, 1500);
-        timeoutTimer = setTimeout(() => controller.abort(), 12000);
+        timeoutTimer = setTimeout(() => controller.abort(), healthCheckTimeoutMs);
         try {
             const response = await fetch(healthUrl, {
                 cache: 'no-store',
@@ -87,44 +123,59 @@ export function startRenderWakeupMonitor(apiUrl, {
                     console.warn('Render devolvió un estado de salud ilegible.', error);
                 }
                 if (health?.status === 'starting') {
-                    show('Render se está iniciando…');
+                    handleUnhealthyResponse('Render se está iniciando…', 6000);
                 } else {
-                    show('Render aún no está disponible…');
+                    handleUnhealthyResponse('Render aún no está disponible…', 6000);
                 }
-                scheduleRetry(6000);
                 return;
             }
-            show('Render aún no está disponible…');
-            scheduleRetry(10000);
+            handleUnhealthyResponse('Render aún no está disponible…', 10000);
         } catch {
             if (stopped) return;
             if (!navigator.onLine) {
+                unavailable = true;
                 hide();
                 resolveWaiters(false);
                 return;
             }
-            show('Conectando con Render…');
-            scheduleRetry(10000);
+            handleUnhealthyResponse(
+                spinnerOnly
+                    ? ''
+                    : (retryOnFailure ? 'Conectando con Render…' : 'Render no está disponible. Puedes reintentar.'),
+                10000
+            );
         } finally {
             if (slowTimer !== null) clearTimeout(slowTimer);
             if (timeoutTimer !== null) clearTimeout(timeoutTimer);
             slowTimer = null;
             timeoutTimer = null;
             inFlightController = null;
-            if (!stopped && !ready && navigator.onLine) scheduleRetry(0);
+            if (!stopped && !ready && retryOnFailure && navigator.onLine) scheduleRetry(0);
         }
     };
     const handleOnline = () => {
         if (retryTimer !== null) clearTimeout(retryTimer);
         retryTimer = null;
+        unavailable = false;
         void checkHealth();
     };
     const handleOffline = () => {
         if (retryTimer !== null) clearTimeout(retryTimer);
         retryTimer = null;
+        ready = false;
+        unavailable = true;
         inFlightController?.abort();
         hide();
         resolveWaiters(false);
+    };
+    const checkNow = () => {
+        if (stopped || !navigator.onLine) return Promise.resolve(false);
+        if (retryTimer !== null) clearTimeout(retryTimer);
+        retryTimer = null;
+        unavailable = false;
+        const readiness = waitUntilReady();
+        void checkHealth();
+        return readiness;
     };
     const waitUntilReady = signal => {
         if (signal?.aborted) {
@@ -132,19 +183,25 @@ export function startRenderWakeupMonitor(apiUrl, {
                 signal.reason || new DOMException('La solicitud fue cancelada.', 'AbortError')
             );
         }
-        if (ready || !navigator.onLine || stopped) return Promise.resolve(ready);
+        if (ready || unavailable || !navigator.onLine || stopped) return Promise.resolve(ready);
         return new Promise((resolve, reject) => {
+            let readinessTimer = null;
             const finish = connected => {
                 waiters.delete(finish);
+                if (readinessTimer !== null) clearTimeout(readinessTimer);
                 signal?.removeEventListener('abort', abort);
                 resolve(connected);
             };
             const abort = () => {
                 waiters.delete(finish);
+                if (readinessTimer !== null) clearTimeout(readinessTimer);
                 reject(signal.reason || new DOMException('La solicitud fue cancelada.', 'AbortError'));
             };
             waiters.add(finish);
             signal?.addEventListener('abort', abort, { once: true });
+            if (readinessTimeoutMs > 0) {
+                readinessTimer = setTimeout(() => finish(false), readinessTimeoutMs);
+            }
             if (!navigator.onLine) finish(false);
         });
     };
@@ -165,5 +222,5 @@ export function startRenderWakeupMonitor(apiUrl, {
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
     void checkHealth();
-    return { stop, waitUntilReady };
+    return { checkNow, markUnavailable, stop, waitUntilReady };
 }

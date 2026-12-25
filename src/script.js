@@ -24,6 +24,7 @@ import {
     getSkippedQueueIndices,
     getAccountQueueSnapshotFingerprint,
     hasLocalAccountQueueChanges,
+    getShuffleCandidates,
     isQueueTrackPlayable,
     isCurrentAccountQueuePlayRequest,
     normalizeSharedQueueJoinSnapshot,
@@ -37,6 +38,7 @@ import {
 import {
     PLAYBACK_TRANSFER_AUDIO_TIMEOUT_MS,
     PLAYBACK_TRANSFER_CLIENT_TIMEOUT_MS,
+    PLAYBACK_CONTROL_TRACK_TIMEOUT_MS,
     createPlaybackTransferSingleFlight,
     isPendingPlaybackTakeoverConfirmed,
     isNewPlaybackTransfer,
@@ -44,6 +46,7 @@ import {
     normalizePendingPlaybackTakeover,
     shouldRetryPendingPlaybackTakeover
 } from './playbackState.js';
+import { getActiveLyricIndex, getLyricTransitionDuration } from './lyricsTiming.js';
 import { fetchSpotifyLikedTracksPage } from './spotifyClient.js';
 import {
     formatPlaybackRelativeTime,
@@ -153,7 +156,13 @@ export function initMusicPlayer() {
             profilePlaylists: [...profilePlaylistCache.values()],
             playlistSavers: [...playlistSaversCache.values()],
             currentFriends,
-            localUser: getCachedOfflineUser() || getStoredUser()
+            localUser: getCachedOfflineUser() || getStoredUser(),
+            onResourceDownloaded: (key, songId) => {
+                if (!/^song:.+:audio$/.test(key) || !songId) return;
+                offlineAudioSongIds.add(String(songId));
+                if (isAllSongsMode) renderAllSongs();
+                else if (isPlaylistViewMode && activePlaylistId) openPlaylistView(activePlaylistId);
+            }
         }),
         updateStatus: updateOfflineCacheStatus,
         getActiveObjectUrl: () => activeAudioObjectUrl
@@ -1418,13 +1427,15 @@ export function initMusicPlayer() {
             return cover;
         }
         const songId = String(playback?.songId || '');
-        const track = fallbackTrack || playlist.find(item => String(item._id || item.id || '') === songId);
+        const track = fallbackTrack
+            || playlist.find(item => String(item._id || item.id || '') === songId)
+            || null;
         const libraryCover = typeof track?.cover === 'string' ? track.cover.trim() : '';
         if (libraryCover && !isDefaultArtworkUrl(libraryCover)
             && !/^(?:blob|file|filesystem|capacitor|content):/i.test(libraryCover)) {
             return libraryCover;
         }
-        return getSongCover(track) || '';
+        return track ? (getSongCover(track) || '') : '';
     }
 
     function findRemotePlaybackTrack() {
@@ -1602,16 +1613,6 @@ export function initMusicPlayer() {
 
     function formatLyricsEditor(lyrics) {
         return lyrics.map(({ time, text }) => `${formatLyricTimestamp(time)} | ${text}`).join('\n');
-    }
-
-    function getActiveLyricIndex(lyrics, time) {
-        if (lyrics.length > 1 && lyrics.every(line => line.time === 0)) return -1;
-        let activeIndex = -1;
-        for (let index = 0; index < lyrics.length; index += 1) {
-            if (time < lyrics[index].time) break;
-            activeIndex = index;
-        }
-        return activeIndex;
     }
 
     function seekAudioToTime(audioElement, time, onSeek = () => {}) {
@@ -1801,12 +1802,22 @@ export function initMusicPlayer() {
         const previousActiveIndex = list.dataset.activeIndex === ''
             ? null
             : Number(list.dataset.activeIndex);
+        const lyricTransitionDuration = getLyricTransitionDuration(
+            lyrics,
+            activeIndex,
+            time,
+            350,
+            window.matchMedia('(prefers-reduced-motion: reduce)').matches
+        );
         const changedIndices = new Set([
             activeIndex - 1, activeIndex, activeIndex + 1,
             ...(Number.isInteger(previousActiveIndex)
                 ? [previousActiveIndex - 1, previousActiveIndex, previousActiveIndex + 1]
                 : [])
         ]);
+        if (list.dataset.activeIndex !== String(activeIndex)) {
+            list.style.setProperty('--lyric-transition-duration', `${lyricTransitionDuration}ms`);
+        }
         changedIndices.forEach(index => {
             const line = list.querySelector(`[data-lyric-index="${index}"]`);
             if (!line) return;
@@ -1830,10 +1841,13 @@ export function initMusicPlayer() {
                     const lineTop = activeLine.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop;
                     list.scrollTo({
                         top: Math.max(0, lineTop - list.clientHeight * 0.38),
-                        behavior: 'smooth'
+                        behavior: lyricTransitionDuration < 250 ? 'auto' : 'smooth'
                     });
                 } else {
-                    activeLine?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+                    activeLine?.scrollIntoView({
+                        block: 'nearest',
+                        behavior: lyricTransitionDuration < 250 ? 'auto' : 'smooth'
+                    });
                 }
             }
         }
@@ -1869,23 +1883,36 @@ export function initMusicPlayer() {
     function updateLyricsPlaybackFrame() {
         lyricsPlaybackFrame = null;
         const playback = getRemotePlaybackSession();
-        if (playback ? playback.isPlaying === false : audio.paused) return;
+        const isPlaybackPlaying = playback ? playback.isPlaying !== false : !audio.paused;
+        const isEditorPreviewPlaying = Boolean(
+            isEditSongMode
+            && editPreviewAudio
+            && !editPreviewAudio.paused
+            && !editPreviewAudio.ended
+        );
+        if (!isPlaybackPlaying && !isEditorPreviewPlaying) return;
 
-        if (playback) {
+        if (isPlaybackPlaying && playback) {
             updateCurrentLyric(getLyricsTrack(), getSharedPlaybackTime(playback));
-        } else {
+        } else if (isPlaybackPlaying) {
             const track = getCurrentTrack();
             if (track && isCurrentAudioSource(track)) {
                 updateCurrentLyric(track, Number.isFinite(audio.currentTime) ? audio.currentTime : 0);
             }
         }
-        if (isLyricsMode) updateLyricsPlaybackProgress();
-        lyricsPlaybackFrame = requestAnimationFrame(updateLyricsPlaybackFrame);
+        if (isLyricsMode && isPlaybackPlaying) updateLyricsPlaybackProgress();
+        if (isEditSongMode && (isEditorPreviewPlaying || (!editPreviewAudio && isPlaybackPlaying))) {
+            updateEditLyricsPreview();
+        }
+        if (isPlaybackPlaying || isEditorPreviewPlaying) {
+            lyricsPlaybackFrame = requestAnimationFrame(updateLyricsPlaybackFrame);
+        }
     }
 
     function syncLyricsPlaybackFrame() {
         const playback = getRemotePlaybackSession();
-        const isPlaying = playback ? playback.isPlaying !== false : !audio.paused;
+        const isPlaying = (playback ? playback.isPlaying !== false : !audio.paused)
+            || Boolean(isEditSongMode && editPreviewAudio && !editPreviewAudio.paused && !editPreviewAudio.ended);
         if (!isPlaying) {
             stopLyricsPlaybackFrame();
             return;
@@ -1943,15 +1970,13 @@ export function initMusicPlayer() {
                 setLyricAssignedColorsAppearance(nowPlayingLyricNext, true);
                 setLyricAssignedColorsAppearance(nowPlayingLyricIncoming, false, '#929292');
                 nowPlayingLyricPendingIndex = activeIndex;
-                const nextLyricTime = lyrics[activeIndex + 1]?.time;
-                const transitionDuration = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-                    ? 1
-                    : Math.min(
-                        620,
-                        nextLyricTime !== undefined
-                            ? Math.max(0, (nextLyricTime - time) * 1000)
-                            : 620
-                    );
+                const transitionDuration = getLyricTransitionDuration(
+                    lyrics,
+                    activeIndex,
+                    time,
+                    620,
+                    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+                );
                 nowPlayingLyric.style.setProperty('--lyric-transition-duration', `${transitionDuration}ms`);
                 nowPlayingLyric.classList.add('is-advancing');
                 nowPlayingLyricAnimationTimeout = setTimeout(
@@ -3768,7 +3793,7 @@ export function initMusicPlayer() {
                 action,
                 deviceId: playbackDeviceId,
                 ...details
-            }, 7000);
+            }, action === 'playTrack' ? PLAYBACK_CONTROL_TRACK_TIMEOUT_MS + 10000 : 7000);
             if (
                 !response.success
                 && ['toggle', 'next', 'previous', 'playTrack'].includes(action)
@@ -5013,10 +5038,9 @@ export function initMusicPlayer() {
                             }
                         }, isCurrent, signal, skippedIndices)
                     ));
+                    const started = await playbackPromise;
+                    if (!started) throw new Error('No se pudo iniciar la canción solicitada en esta PC.');
                     acknowledgeResult({ success: true });
-                    void playbackPromise.then(started => {
-                        if (!started) console.warn('El anfitrión no pudo iniciar la canción solicitada.');
-                    }).catch(error => console.error('Falló la carga de la canción solicitada en el anfitrión.', error));
                     return;
                 } else {
                     acknowledgeResult({ success: false, error: 'El control remoto solicitado no es válido.' });
@@ -5669,10 +5693,15 @@ export function initMusicPlayer() {
             }
             if (currentPosition >= 0 && currentPosition < explicitQueueLength) {
                 const playbackPromise = playUpcomingQueueTrack(currentPosition);
-                acknowledge({ success: true });
-                void playbackPromise.then(loaded => {
-                    if (!loaded) console.warn('El anfitrión no pudo iniciar la canción solicitada desde la cola.');
-                }).catch(error => console.error('Falló la carga de la canción solicitada desde la cola.', error));
+                try {
+                    const loaded = await playbackPromise;
+                    acknowledge(loaded
+                        ? { success: true }
+                        : { success: false, error: 'No se pudo iniciar la canción solicitada desde la cola.' });
+                } catch (error) {
+                    console.error('Falló la carga de la canción solicitada desde la cola.', error);
+                    acknowledge({ success: false, error: error.message || 'No se pudo reproducir la canción.' });
+                }
                 return;
             }
             const source = currentPosition >= explicitQueueLength && isShuffle ? 'shuffle' : 'regular';
@@ -5697,9 +5726,11 @@ export function initMusicPlayer() {
             try {
                 const playbackPromise = loadAndPlayTrack(trackIndex, source);
                 renderQueue({ syncAccount: false, syncShared: false });
-                acknowledge({ success: true });
-                commandAcknowledged = true;
                 const loaded = await playbackPromise;
+                acknowledge(loaded
+                    ? { success: true }
+                    : { success: false, error: 'No se pudo reproducir la canción solicitada.' });
+                commandAcknowledged = true;
                 if (loaded && currentPosition >= explicitQueueLength) {
                     if (isShuffle) consumeUnplayedTrackIds(consumedShuffleTrackIds);
                 } else if (!loaded && audioSourceLoadToken === previousLoadToken + 1) {
@@ -7489,12 +7520,16 @@ export function initMusicPlayer() {
     }
 
     function buildShuffleQueue() {
-        const anchorTrackId = generalQueueAnchorTrackId || getTrackStorageId(getCurrentTrack());
-        const indices = activeQueueTracks
-            .map(track => playlist.indexOf(track))
-            .filter(index => index !== -1 && getTrackStorageId(playlist[index]) !== String(anchorTrackId));
-
-        return shuffleIndices(indices);
+        const anchorTrackId = getTrackStorageId(getCurrentTrack())
+            || generalQueueAnchorTrackId
+            || '';
+        const sourceTracks = queueName === 'GENERAL' && !activePlaylistId
+            ? [...playlist]
+            : activeQueueTracks;
+        const sourceIndices = getShuffleCandidates(sourceTracks, anchorTrackId)
+            .map(relativeIndex => playlist.indexOf(sourceTracks[relativeIndex]))
+            .filter(index => index !== -1);
+        return shuffleIndices(sourceIndices);
     }
 
     function buildShuffleQueuePreserving(previousTrackIds) {
@@ -12558,7 +12593,12 @@ export function initMusicPlayer() {
         editPreviewAudio = new Audio(editPreviewObjectUrl);
         editPreviewAudio.addEventListener('timeupdate', updateEditLyricsPreview);
         editPreviewAudio.addEventListener('seeked', updateEditLyricsPreview);
-        editPreviewAudio.addEventListener('ended', updateEditLyricsPreview);
+        editPreviewAudio.addEventListener('play', syncLyricsPlaybackFrame);
+        editPreviewAudio.addEventListener('pause', syncLyricsPlaybackFrame);
+        editPreviewAudio.addEventListener('ended', () => {
+            updateEditLyricsPreview();
+            syncLyricsPlaybackFrame();
+        });
         editPreviewAudio.addEventListener('error', () => {
             setEditorStatus(editLyricsStatus, 'No se pudo reproducir el archivo de audio seleccionado.', true);
         }, { once: true });

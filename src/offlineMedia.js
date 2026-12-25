@@ -47,7 +47,8 @@ function getDriveFileId(resource, baseUrl = 'https://amgc.invalid') {
     try {
         const url = new URL(resource, baseUrl);
         const isDriveHost = /(^|\.)drive\.google\.com$/i.test(url.hostname)
-            || /(^|\.)drive\.usercontent\.google\.com$/i.test(url.hostname);
+            || /(^|\.)drive\.usercontent\.google\.com$/i.test(url.hostname)
+            || url.hostname === 'drive.usercontent.google.com';
         if (isDriveHost) {
             const fileId = url.searchParams.get('id')
                 || url.pathname.match(/\/d\/([\w-]+)/)?.[1];
@@ -389,6 +390,8 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
                                 if (existing?.blob?.size > 0 && existing.sourceUrl === item.resolvedUrl) {
                                     if (/^song:.+:audio$/.test(item.key)) {
                                         await markOfflineMediaForOfflineMode(item.key);
+                                        const songId = item.key.match(/^song:(.+):audio$/)?.[1];
+                                        if (songId) getState().onResourceDownloaded?.(item.key, songId);
                                     }
                                     continue;
                                 }
@@ -399,6 +402,10 @@ export function createOfflineMediaManager({ apiUrl, getState, updateStatus, getA
                                     item.resolvedUrl,
                                     /^song:.+:audio$/.test(item.key)
                                 );
+                                if (/^song:.+:audio$/.test(item.key)) {
+                                    const songId = item.key.match(/^song:(.+):audio$/)?.[1];
+                                    if (songId) getState().onResourceDownloaded?.(item.key, songId);
+                                }
                             }
                             downloadedResourceCount += group.items.length;
                         } catch (error) {

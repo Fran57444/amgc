@@ -24,7 +24,7 @@
     "analyze:media": "node backend/analyze-media-traffic.js",
     "build": "vite build",
     "lint": "oxlint",
-    "test:playback": "node --test tests/playbackQueue.test.js",
+    "test:playback": "node --test tests/playbackQueue.test.js tests/lyricsTiming.test.js",
     "test:updater": "node --test tests/desktopUpdater.test.js tests/desktopAuthSession.test.js",
     "preview": "vite preview"
   },

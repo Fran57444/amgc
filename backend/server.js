@@ -32,6 +32,7 @@ import {
 import {
   isPlaybackTransferConfirmed,
   isPlaybackTransferLockExpired,
+  PLAYBACK_CONTROL_TRACK_TIMEOUT_MS,
   PLAYBACK_TRANSFER_AUDIO_TIMEOUT_MS,
   PLAYBACK_TRANSFER_TIMEOUT_MS,
   getPlaybackTransferResumeState,
@@ -2500,17 +2501,23 @@ app.post('/api/users/status', async (req, res) => {
         && typeof currentPlayback.transferId === 'string'
         && currentPlayback.transferId === lastPlayed.transferId;
       const incomingUpdatedAt = Date.parse(lastPlayed.updatedAt || '');
+      const incomingSourceUpdatedAt = Number.isFinite(incomingUpdatedAt) ? incomingUpdatedAt : Date.now();
+      const currentSourceUpdatedAt = Number(currentPlayback?.sourceUpdatedAt)
+        || Date.parse(currentPlayback?.updatedAt || '')
+        || 0;
       const staleOwnerUpdate = Boolean(
         currentPlayback?.sourceUpdatedAt
         && incomingDeviceId === currentPlayback.deviceId
         && Number.isFinite(incomingUpdatedAt)
         && incomingUpdatedAt < currentPlayback.sourceUpdatedAt
       );
+      const incomingSnapshotIsNewer = incomingSourceUpdatedAt >= currentSourceUpdatedAt;
       const shouldAcceptPlaybackUpdate = currentPlayback?.transferPending === true
         ? transferAllowsIncoming
         : (
           !currentPlayback?.deviceId
           || incomingDeviceId === currentPlayback?.deviceId
+          || incomingSnapshotIsNewer
           || (
             playbackTransferTargetByUser.get(userKey)?.deviceId === incomingDeviceId
             && playbackTransferTargetByUser.get(userKey)?.transferId === lastPlayed.transferId
@@ -2647,7 +2654,10 @@ app.post('/api/users/status', async (req, res) => {
             {
               $or: [
                 { 'lastPlayed.deviceId': incomingDeviceId },
-                { 'lastPlayed.deviceId': { $exists: false } }
+                { 'lastPlayed.deviceId': { $exists: false } },
+                {
+                  'lastPlayed.sourceUpdatedAt': { $lte: incomingSourceUpdatedAt }
+                }
               ]
             },
             {
@@ -5835,19 +5845,20 @@ if (isMainModule) {
       const command = { action };
       if (action === 'seek') command.position = Number(position);
       if (action === 'playTrack') command.songId = songId.trim();
-      ownerSocket.timeout(5000).emit('playbackControlCommand', command, (timeoutError, result) => {
-        if (timeoutError) {
-          acknowledgeResult({
-            success: false,
-            error: 'El dispositivo no respondió al control remoto.',
-            ownerUnresponsive: true
-          });
-          return;
-        }
-        acknowledgeResult(result?.success
-          ? { success: true }
-          : { success: false, error: result?.error || 'No se pudo controlar la reproducción.' });
-      });
+      ownerSocket.timeout(action === 'playTrack' ? PLAYBACK_CONTROL_TRACK_TIMEOUT_MS + 5000 : 5000)
+        .emit('playbackControlCommand', command, (timeoutError, result) => {
+          if (timeoutError) {
+            acknowledgeResult({
+              success: false,
+              error: 'El dispositivo no respondió al control remoto.',
+              ownerUnresponsive: true
+            });
+            return;
+          }
+          acknowledgeResult(result?.success
+            ? { success: true }
+            : { success: false, error: result?.error || 'No se pudo controlar la reproducción.' });
+        });
     });
 
     socket.on('accountQueueRequest', async (acknowledge = () => {}) => {
@@ -7634,15 +7645,10 @@ if (isMainModule) {
             ? currentPlayback?.lastHeardAt
             : undefined;
         const staleOwnerUpdate = !isAuthorizedTransferUpdate
-          && currentPlayback?.deviceId === sourceDeviceId
-          && Number(currentPlayback.sourceUpdatedAt) > incomingSourceUpdatedAt;
+          && Boolean(currentPlayback?.deviceId)
+          && Number(currentPlayback.sourceUpdatedAt || Date.parse(currentPlayback.updatedAt || '') || 0) > incomingSourceUpdatedAt;
         if (
           (currentPlayback?.transferPending === true && !isAuthorizedTransferUpdate)
-          || (
-            currentPlayback?.deviceId
-            && currentPlayback.deviceId !== sourceDeviceId
-            && !isAuthorizedTransferUpdate
-          )
           || staleOwnerUpdate
         ) {
           socket.emit('playbackOwnerChanged', {
@@ -7726,7 +7732,8 @@ if (isMainModule) {
                 {
                   $or: [
                     { 'lastPlayed.deviceId': sourceDeviceId },
-                    { 'lastPlayed.deviceId': { $exists: false } }
+                    { 'lastPlayed.deviceId': { $exists: false } },
+                    { 'lastPlayed.sourceUpdatedAt': { $lte: sharedPlayback.sourceUpdatedAt } }
                   ]
                 },
                 {

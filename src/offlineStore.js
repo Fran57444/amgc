@@ -234,6 +234,7 @@ export async function getOfflineAudioSongIds(isCurrentSource = null, onCachedRec
 export function isOfflineAudioRecord(record) {
     return Boolean(
         /^song:.+:audio$/.test(record?.key || '')
+        && record?.offlineMode === true
         && hasOfflineMediaPayload(record)
     );
 }

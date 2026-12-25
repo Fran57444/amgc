@@ -104,6 +104,64 @@ test('Render readiness accepts a healthy response', async t => {
     assert.equal(await monitor.waitUntilReady(), true);
 });
 
+test('Render readiness fails fast without repeatedly probing an unstable connection', async t => {
+    let healthChecks = 0;
+    const environment = installMonitorEnvironment(async () => {
+        healthChecks += 1;
+        return { ok: false, status: 503, json: async () => ({ status: 'starting' }) };
+    });
+    const monitor = startRenderWakeupMonitor('https://mmamgc.onrender.com/api', {
+        requireHealthyStatus: true,
+        retryOnFailure: false
+    });
+    t.after(() => {
+        monitor.stop();
+        environment.restore();
+    });
+
+    assert.equal(await monitor.waitUntilReady(), false);
+    assert.equal(await monitor.waitUntilReady(), false);
+    assert.equal(healthChecks, 1);
+    assert.equal(environment.title.textContent, 'Render se está iniciando…');
+});
+
+test('Render readiness can be checked again after a user-requested retry', async t => {
+    let healthChecks = 0;
+    const environment = installMonitorEnvironment(async () => {
+        healthChecks += 1;
+        return healthChecks === 1
+            ? { ok: false, status: 503, json: async () => ({ status: 'starting' }) }
+            : { ok: true, status: 200 };
+    });
+    const monitor = startRenderWakeupMonitor('https://mmamgc.onrender.com/api', {
+        requireHealthyStatus: true,
+        retryOnFailure: false
+    });
+    t.after(() => {
+        monitor.stop();
+        environment.restore();
+    });
+
+    assert.equal(await monitor.waitUntilReady(), false);
+    assert.equal(await monitor.checkNow(), true);
+    assert.equal(healthChecks, 2);
+});
+
+test('Render readiness waiters time out when the health check stalls', async t => {
+    const environment = installMonitorEnvironment(() => new Promise(() => {}));
+    const monitor = startRenderWakeupMonitor('https://mmamgc.onrender.com/api', {
+        requireHealthyStatus: true,
+        retryOnFailure: false,
+        readinessTimeoutMs: 5
+    });
+    t.after(() => {
+        monitor.stop();
+        environment.restore();
+    });
+
+    assert.equal(await monitor.waitUntilReady(), false);
+});
+
 test('Render readiness honors cancellation before the service responds', async t => {
     const environment = installMonitorEnvironment(() => new Promise(() => {}));
     const monitor = startRenderWakeupMonitor('https://mmamgc.onrender.com/api', {

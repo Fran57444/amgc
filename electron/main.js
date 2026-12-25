@@ -154,6 +154,9 @@ let discordRpcLastError = null;
 let discordRpcLastActivityAt = null;
 let discordLastArtworkStatus = null;
 let desktopUpdater = null;
+let desktopUpdateCheckTimer = null;
+let desktopUpdateLastCheckAt = 0;
+const DESKTOP_UPDATE_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 let desktopUpdateState = {
     status: 'checking',
     version: null,
@@ -333,9 +336,20 @@ function initializeDesktopUpdates() {
 
     desktopUpdateLogPath = path.join(app.getPath('userData'), 'update-helper.log');
     desktopUpdater = createDesktopUpdater({ app, setState: setDesktopUpdateState });
-    void desktopUpdater.checkForUpdates().catch(error => {
-        console.error('No se pudo comprobar si hay actualizaciones de AMGC.', error);
-    });
+    const checkForUpdatesInBackground = () => {
+        if (!desktopUpdater) return;
+        const now = Date.now();
+        if (now - desktopUpdateLastCheckAt < 60 * 1000) return;
+        desktopUpdateLastCheckAt = now;
+        void desktopUpdater.checkForUpdates().catch(error => {
+            console.error('No se pudo comprobar si hay actualizaciones de AMGC.', error);
+        });
+    };
+    checkForUpdatesInBackground();
+    desktopUpdateCheckTimer = setInterval(checkForUpdatesInBackground, DESKTOP_UPDATE_CHECK_INTERVAL_MS);
+    for (const browserWindow of BrowserWindow.getAllWindows()) {
+        browserWindow.on('focus', checkForUpdatesInBackground);
+    }
 }
 
 function logDiscordRpc(message) {

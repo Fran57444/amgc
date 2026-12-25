@@ -665,7 +665,7 @@ input, textarea, select {
 .lyrics-view-heading span { color: rgba(255,255,255,0.72); }
 .timed-lyrics-list { list-style: none; margin: 0; padding: 8px 24px 24px; width: 100%; box-sizing: border-box; overflow-y: auto; scrollbar-color: rgba(255,255,255,0.25) transparent; }
 .full-lyrics-list { flex: 1; }
-.timed-lyric-line { margin: 2px 0; border-left: 3px solid transparent; border-radius: 6px; transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease; }
+.timed-lyric-line { margin: 2px 0; border-left: 3px solid transparent; border-radius: 6px; transition: background-color var(--lyric-transition-duration, 200ms) ease, border-color var(--lyric-transition-duration, 200ms) ease, color var(--lyric-transition-duration, 200ms) ease; }
 .timed-lyric-line.active { border-left-color: var(--lyric-accent, #ff8a00); background: rgba(255,255,255,0.12); color: #fff; }
 .timed-lyric-seek { display: flex; align-items: baseline; gap: 16px; width: 100%; padding: 9px 12px; border: 0; background: transparent; color: rgba(255,255,255,0.72); text-align: left; cursor: pointer; }
 .timed-lyric-seek:hover { color: #fff; background: rgba(255,255,255,0.06); }
@@ -683,7 +683,7 @@ input, textarea, select {
 #lyrics-panel .full-lyrics-list::-webkit-scrollbar { display: none; }
 #lyrics-panel .timed-lyric-line {
     margin: 10px 0; border: 0; border-radius: 0; background: transparent; opacity: 0.38;
-    color: var(--lyrics-text-color, #fff); transition: opacity 0.35s ease;
+    color: var(--lyrics-text-color, #fff); transition: opacity var(--lyric-transition-duration, 350ms) ease;
 }
 #lyrics-panel .timed-lyric-line.previous,
 #lyrics-panel .timed-lyric-line.next { opacity: 0.58; }
@@ -953,7 +953,7 @@ img.no-image { font-size: 0.65rem; object-fit: none; }
 .all-songs-item-name { min-width: 0; font-size: 0.9rem; font-weight: 600; }
 .all-songs-lyrics-icon { flex: 0 0 auto; width: 18px; height: 18px; object-fit: contain; }
 .all-songs-item-artist { font-size: 0.75rem; color: rgba(255,255,255,0.6); }
-.offline-ready-badge { position: absolute; right: -3px; bottom: -3px; z-index: 2; display: grid; width: 14px; height: 14px; place-items: center; border: 1.5px solid  rgba(46, 12, 73, 0.72); border-radius: 50%; background: #a47ddc; color: #1f1027; font-size: 9px; font-weight: 900; line-height: 1; box-shadow: 0 1px 4px  rgba(0,0,0,.55); }
+.offline-ready-badge { position: absolute; right: -3px; bottom: -3px; z-index: 2; display: grid; width: 14px; height: 14px; place-items: center; border: 1.5px solid #000; border-radius: 50%; background: #000; color: #a47ddc; font-size: 9px; font-weight: 900; line-height: 1; box-shadow: 0 1px 4px  rgba(0,0,0,.55); }
 #all-songs-list .all-songs-item-artist {
     min-width: 0;
     overflow: hidden;
@@ -1076,7 +1076,7 @@ img.no-image { font-size: 0.65rem; object-fit: none; }
 .spotify-unavailable-track .playlist-added-by { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .spotify-like-item > button { flex: 0 0 auto; margin-left: auto; white-space: nowrap; }
 .spotify-missing-cover { position: relative; }
-.spotify-missing-symbol { position: absolute; top: -4px; right: -4px; display: grid; width: 17px; height: 17px; place-items: center; border: 1px solid #000; border-radius: 50%; background: #8d5be8; color: #fff; font-size: 0.75rem; line-height: 1; }
+.spotify-missing-symbol { position: absolute; top: -4px; right: -4px; display: grid; width: 17px; height: 17px; place-items: center; border: 1px solid #000; border-radius: 50%; background: #000; color: #a47ddc; font-size: 0.75rem; line-height: 1; }
 .playlist-direct-add-dialog { box-sizing: border-box; width: min(1400px, calc(100vw - 28px)); max-width: 1400px; max-height: min(92vh, 900px); padding: 18px; overflow: auto; border: 1px solid rgba(255,255,255,0.18); border-radius: 14px; background: #111; color: #fff; }
 .playlist-direct-add-dialog::backdrop { background: rgba(0,0,0,0.78); backdrop-filter: blur(4px); }
 .playlist-direct-add-dialog > header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }

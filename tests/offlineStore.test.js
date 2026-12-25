@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isOfflineAudioRecord } from '../src/offlineStore.js';
 
-test('downloaded audio blobs and Android files are recognized as offline-ready', () => {
+test('only explicitly offline-mode audio blobs and Android files are recognized as offline-ready', () => {
   assert.equal(isOfflineAudioRecord({
     key: 'song:song-1:audio',
     offlineMode: true,
@@ -17,11 +17,11 @@ test('downloaded audio blobs and Android files are recognized as offline-ready',
     key: 'song:song-1:audio',
     offlineMode: false,
     blob: new Blob(['audio'])
-  }), true);
+  }), false);
   assert.equal(isOfflineAudioRecord({
     key: 'song:song-1:audio',
     localPath: 'C:\\music\\song.mp3'
-  }), true);
+  }), false);
   assert.equal(isOfflineAudioRecord({
     key: 'song:song-1:audio',
     offlineMode: false
