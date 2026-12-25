@@ -2,6 +2,15 @@ export function getQueueScrollTop({ manualClick = false, previousScrollTop = 0 }
   return manualClick ? 0 : Math.max(0, Number(previousScrollTop) || 0);
 }
 
+export function getPreviousQueueTrackIndex(queue, currentTrackId) {
+  if (!Array.isArray(queue) || !currentTrackId) return -1;
+  const normalizedCurrentTrackId = String(currentTrackId);
+  const currentPosition = queue.findIndex(track => (
+    String(track?._id || track?.id || '') === normalizedCurrentTrackId
+  ));
+  return currentPosition > 0 ? currentPosition - 1 : -1;
+}
+
 export function getShuffleCandidates(queue, currentTrackId) {
   if (!Array.isArray(queue)) return [];
   const normalizedCurrentTrackId = String(currentTrackId || '');

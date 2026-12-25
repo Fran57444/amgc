@@ -5,6 +5,7 @@ import {
   appendAccountQueueSong,
   applyAccountQueueAdvance,
   createPlaybackNavigationQueue,
+  getPreviousQueueTrackIndex,
   getQueueAdvanceCount,
   getShuffleCandidates,
   getSequentialQueueIndices,
@@ -36,6 +37,7 @@ import {
   isNewPlaybackTransfer,
   isStaleDeferredPlaybackOwnerUpdate,
   normalizePendingPlaybackTakeover,
+  shouldRestartCurrentOnPrevious,
   normalizePlaybackDeviceList,
   shouldRetryPendingPlaybackTakeover
 } from '../src/playbackState.js';
@@ -151,6 +153,18 @@ test('manual queue clicks reset scroll while other updates preserve it', () => {
   assert.equal(getQueueScrollTop({ manualClick: true, previousScrollTop: 640 }), 0);
   assert.equal(getQueueScrollTop({ manualClick: false, previousScrollTop: 640 }), 640);
   assert.equal(getQueueScrollTop({ manualClick: false, previousScrollTop: -20 }), 0);
+});
+
+test('previous playback restarts after ten seconds or without an available previous track', () => {
+  assert.equal(shouldRestartCurrentOnPrevious({ currentTime: 9.99, hasPrevious: true }), false);
+  assert.equal(shouldRestartCurrentOnPrevious({ currentTime: 10, hasPrevious: true }), true);
+  assert.equal(shouldRestartCurrentOnPrevious({ currentTime: 2, hasPrevious: false }), true);
+});
+
+test('previous track follows the complete current queue order when jumping ahead', () => {
+  const queue = Array.from({ length: 10 }, (_, index) => ({ _id: `song-${index + 1}` }));
+  assert.equal(getPreviousQueueTrackIndex(queue, 'song-10'), 8);
+  assert.equal(getPreviousQueueTrackIndex(queue, 'song-1'), -1);
 });
 
 test('queue source selection retains skipped tracks in playback order', () => {

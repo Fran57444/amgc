@@ -2501,23 +2501,17 @@ app.post('/api/users/status', async (req, res) => {
         && typeof currentPlayback.transferId === 'string'
         && currentPlayback.transferId === lastPlayed.transferId;
       const incomingUpdatedAt = Date.parse(lastPlayed.updatedAt || '');
-      const incomingSourceUpdatedAt = Number.isFinite(incomingUpdatedAt) ? incomingUpdatedAt : Date.now();
-      const currentSourceUpdatedAt = Number(currentPlayback?.sourceUpdatedAt)
-        || Date.parse(currentPlayback?.updatedAt || '')
-        || 0;
       const staleOwnerUpdate = Boolean(
         currentPlayback?.sourceUpdatedAt
         && incomingDeviceId === currentPlayback.deviceId
         && Number.isFinite(incomingUpdatedAt)
         && incomingUpdatedAt < currentPlayback.sourceUpdatedAt
       );
-      const incomingSnapshotIsNewer = incomingSourceUpdatedAt >= currentSourceUpdatedAt;
       const shouldAcceptPlaybackUpdate = currentPlayback?.transferPending === true
         ? transferAllowsIncoming
         : (
           !currentPlayback?.deviceId
           || incomingDeviceId === currentPlayback?.deviceId
-          || incomingSnapshotIsNewer
           || (
             playbackTransferTargetByUser.get(userKey)?.deviceId === incomingDeviceId
             && playbackTransferTargetByUser.get(userKey)?.transferId === lastPlayed.transferId
@@ -2654,10 +2648,7 @@ app.post('/api/users/status', async (req, res) => {
             {
               $or: [
                 { 'lastPlayed.deviceId': incomingDeviceId },
-                { 'lastPlayed.deviceId': { $exists: false } },
-                {
-                  'lastPlayed.sourceUpdatedAt': { $lte: incomingSourceUpdatedAt }
-                }
+                { 'lastPlayed.deviceId': { $exists: false } }
               ]
             },
             {
@@ -5489,15 +5480,20 @@ if (isMainModule) {
       return socket.data.friendIds;
     };
     const getPlaybackOwnerSocket = playback => {
-      const mappedSocket = io.sockets.sockets.get(playbackSocketByUser.get(authenticatedUserId));
       const isOwnerSocket = activeSocket => (
         activeSocket?.data.userId === authenticatedUserId
         && activeSocket.data.playbackDeviceId === playback?.deviceId
       );
-      if (isOwnerSocket(mappedSocket)) return mappedSocket;
+      // Prefer an exact live match. A playbackSocketByUser entry can become stale
+      // after reconnects and must never redirect control to another device.
       const ownerSocket = [...io.sockets.sockets.values()].find(isOwnerSocket);
-      if (ownerSocket) playbackSocketByUser.set(authenticatedUserId, ownerSocket.id);
-      return ownerSocket;
+      if (ownerSocket?.connected) {
+        playbackSocketByUser.set(authenticatedUserId, ownerSocket.id);
+        return ownerSocket;
+      }
+      const mappedSocket = io.sockets.sockets.get(playbackSocketByUser.get(authenticatedUserId));
+      if (isOwnerSocket(mappedSocket)) return mappedSocket;
+      return null;
     };
     const getConnectedPlaybackDevices = async () => {
       const devices = new Map();
@@ -7645,10 +7641,15 @@ if (isMainModule) {
             ? currentPlayback?.lastHeardAt
             : undefined;
         const staleOwnerUpdate = !isAuthorizedTransferUpdate
-          && Boolean(currentPlayback?.deviceId)
-          && Number(currentPlayback.sourceUpdatedAt || Date.parse(currentPlayback.updatedAt || '') || 0) > incomingSourceUpdatedAt;
+          && currentPlayback?.deviceId === sourceDeviceId
+          && Number(currentPlayback.sourceUpdatedAt) > incomingSourceUpdatedAt;
         if (
           (currentPlayback?.transferPending === true && !isAuthorizedTransferUpdate)
+          || (
+            currentPlayback?.deviceId
+            && currentPlayback.deviceId !== sourceDeviceId
+            && !isAuthorizedTransferUpdate
+          )
           || staleOwnerUpdate
         ) {
           socket.emit('playbackOwnerChanged', {
@@ -7732,8 +7733,7 @@ if (isMainModule) {
                 {
                   $or: [
                     { 'lastPlayed.deviceId': sourceDeviceId },
-                    { 'lastPlayed.deviceId': { $exists: false } },
-                    { 'lastPlayed.sourceUpdatedAt': { $lte: sharedPlayback.sourceUpdatedAt } }
+                    { 'lastPlayed.deviceId': { $exists: false } }
                   ]
                 },
                 {
