@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   appendAccountQueueSongs,
   appendAccountQueueSong,
+  appendPlaybackHistoryEntry,
   applyAccountQueueAdvance,
   createPlaybackNavigationQueue,
   getPreviousQueueTrackIndex,
@@ -12,6 +13,7 @@ import {
   getQueueIndicesWithWrap,
   getQueueScrollTop,
   getSkippedQueueIndices,
+  getSequentialPlaybackQueueIndices,
   getAccountQueueSnapshotFingerprint,
   hasLocalAccountQueueChanges,
   isAccountQueueAddBatchConfirmed,
@@ -37,6 +39,7 @@ import {
   isNewPlaybackTransfer,
   isStaleDeferredPlaybackOwnerUpdate,
   normalizePendingPlaybackTakeover,
+  resolvePlaybackTransferQueue,
   shouldRestartCurrentOnPrevious,
   normalizePlaybackDeviceList,
   shouldRetryPendingPlaybackTakeover
@@ -99,6 +102,31 @@ test('sequential GENERAL queue rendering does not restart at the catalog beginni
   assert.deepEqual(getSequentialQueueIndices(10, 6), [7, 8, 9]);
   assert.deepEqual(getSequentialQueueIndices(10, 9), []);
   assert.deepEqual(getSequentialQueueIndices(10, -1), []);
+});
+
+test('turning shuffle off restores GENERAL order from the current catalog track', () => {
+  const catalogTracks = ['a', 'b', 'c', 'd'].map(id => ({ _id: id }));
+  const staleShuffledQueue = [catalogTracks[3], catalogTracks[0], catalogTracks[2], catalogTracks[1]];
+
+  assert.deepEqual(getSequentialPlaybackQueueIndices({
+    queueName: 'GENERAL',
+    catalogTracks,
+    activeQueueTracks: staleShuffledQueue,
+    anchorTrackId: 'b'
+  }), [2, 3]);
+  assert.deepEqual(getSequentialPlaybackQueueIndices({
+    queueName: 'GENERAL',
+    catalogTracks,
+    activeQueueTracks: staleShuffledQueue,
+    anchorTrackId: 'd'
+  }), []);
+  assert.deepEqual(getSequentialPlaybackQueueIndices({
+    queueName: 'Road playlist',
+    activePlaylistId: 'playlist-id',
+    catalogTracks,
+    activeQueueTracks: [catalogTracks[2], catalogTracks[0], catalogTracks[1]],
+    anchorTrackId: 'c'
+  }), [0, 1]);
 });
 
 test('account queue snapshots resolve the same current, source, and upcoming tracks atomically', () => {
@@ -315,6 +343,27 @@ test('takeover consumes only the selected account-queue item and earlier items',
   });
   assert.deepEqual(queue, ['first', 'selected', 'later']);
   assert.equal(selectUpcomingQueueItemById(queue, 'selected', -1), null);
+});
+
+test('rapid forward navigation keeps every intermediate track in playback history', () => {
+  const first = { track: { id: '1' }, queue: [], queueIndex: 0 };
+  const second = { track: { id: '2' }, queue: [], queueIndex: 1 };
+  const history = appendPlaybackHistoryEntry(
+    appendPlaybackHistoryEntry([], first),
+    second
+  );
+
+  assert.deepEqual(history.map(entry => entry.track.id), ['1', '2']);
+});
+
+test('transferred playback preserves the sender queue order', () => {
+  const tracks = [{ id: '1' }, { id: '2' }, { id: '3' }];
+
+  assert.deepEqual(
+    resolvePlaybackTransferQueue(['3', '1', '2'], tracks),
+    [tracks[2], tracks[0], tracks[1]]
+  );
+  assert.equal(resolvePlaybackTransferQueue(['3', 'missing'], tracks), null);
 });
 
 test('playback navigation starts the newest request immediately and invalidates older work', async () => {

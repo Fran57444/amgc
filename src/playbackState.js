@@ -12,6 +12,21 @@ export function shouldRestartCurrentOnPrevious({
     return !hasPrevious || (Number(currentTime) || 0) >= threshold;
 }
 
+export function resolvePlaybackTransferQueue(songIds, tracks) {
+  if (
+    !Array.isArray(songIds)
+    || songIds.length === 0
+    || songIds.length > 5000
+    || !Array.isArray(tracks)
+  ) return null;
+  const tracksById = new Map(tracks.map(track => [
+    String(track?._id || track?.id || ''),
+    track
+  ]).filter(([trackId]) => trackId));
+  const queue = songIds.map(songId => tracksById.get(String(songId || '')));
+  return queue.every(Boolean) ? queue : null;
+}
+
 export function isPlaybackTransferLockExpired(startedAt, now = Date.now()) {
   return !Number.isFinite(startedAt)
     || !Number.isFinite(now)

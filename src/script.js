@@ -21,6 +21,7 @@ import {
     getQueueAdvanceCount,
     getQueueIndicesWithWrap,
     getQueueScrollTop,
+    getSequentialPlaybackQueueIndices,
     getSkippedQueueIndices,
     getAccountQueueSnapshotFingerprint,
     hasLocalAccountQueueChanges,
@@ -44,6 +45,7 @@ import {
     isNewPlaybackTransfer,
     isStaleDeferredPlaybackOwnerUpdate,
     normalizePendingPlaybackTakeover,
+    resolvePlaybackTransferQueue,
     shouldRestartCurrentOnPrevious,
     shouldRetryPendingPlaybackTakeover
 } from './playbackState.js';
@@ -3397,14 +3399,24 @@ export function initMusicPlayer() {
                     })
                     .filter(Boolean)
                 : [...playlist];
+            const transferredQueue = resolvePlaybackTransferQueue(playback.queueSongIds, playlist);
+            const requestedAnchorSongId = String(playback.queueAnchorSongId || '');
+            const transferredQueueHasContext = Boolean(
+                transferredQueue?.length
+                && (playback.queueKind === 'upcoming'
+                    ? transferredQueue.some(track => getTrackStorageId(track) === requestedAnchorSongId)
+                    : transferredQueue.some(track => getTrackStorageId(track) === requestedSongId))
+            );
             const transferQueueContainsSong = transferQueueTracks.some(track => (
                 String(track._id || track.id) === requestedSongId
             ));
-            const hasTransferPlaylistContext = playback.queueKind === 'upcoming'
+            const hasTransferPlaylistContext = transferredQueueHasContext || (playback.queueKind === 'upcoming'
                 ? Boolean(transferPlaylist)
-                : transferQueueContainsSong;
+                : transferQueueContainsSong);
             const resolvedTransferPlaylist = hasTransferPlaylistContext ? transferPlaylist : null;
-            const resolvedTransferQueue = hasTransferPlaylistContext ? transferQueueTracks : [...playlist];
+            const resolvedTransferQueue = transferredQueueHasContext
+                ? transferredQueue
+                : hasTransferPlaylistContext ? transferQueueTracks : [...playlist];
             isShuffle = playback.shuffle === true;
             isRepeatOne = playback.repeatOne === true;
             audio.loop = isRepeatOne;
@@ -3418,7 +3430,6 @@ export function initMusicPlayer() {
             const alreadyPlayingRequestedSong = shouldResume
                 && !audio.paused
                 && String(getCurrentTrack()?._id || getCurrentTrack()?.id || '') === requestedSongId;
-            const requestedAnchorSongId = String(playback.queueAnchorSongId || '');
             generalQueueAnchorTrackId = resolvedTransferQueue.some(track => (
                 String(track._id || track.id) === requestedAnchorSongId
             ))
@@ -3446,6 +3457,7 @@ export function initMusicPlayer() {
             sharedPlaybackTime = Number(audio.currentTime) || 0;
             sharedPlaybackDuration = Number(audio.duration) || duration;
             if (shouldResume && audio.paused) await audio.play();
+            playbackHistory = [];
             queueName = resolvedTransferPlaylist?.name || 'GENERAL';
             playbackPlaylistId = resolvedTransferPlaylist?.id || null;
             activeQueueTracks = resolvedTransferQueue;
@@ -4120,6 +4132,10 @@ export function initMusicPlayer() {
             queueIndex: Math.max(0, activeQueueTracks.findIndex(queueTrack => (
                 getTrackStorageId(queueTrack) === String(generalQueueAnchorTrackId || '')
             ))),
+            queueSongIds: (activeQueueTracks.length ? activeQueueTracks : playlist)
+                .map(queueTrack => String(queueTrack?._id || queueTrack?.id || ''))
+                .filter(Boolean)
+                .slice(0, 5000),
             queueKind: currentTrackSource === 'custom' ? 'upcoming' : 'source',
             queueAnchorSongId: generalQueueAnchorTrackId || getTrackStorageId(track),
             deviceId: playbackDeviceId,
@@ -7423,14 +7439,13 @@ export function initMusicPlayer() {
 
     function getSequentialQueueIndices() {
         const anchorTrackId = generalQueueAnchorTrackId || getTrackStorageId(getCurrentTrack());
-        const currentPosition = activeQueueTracks.findIndex(track => (
-            getTrackStorageId(track) === String(anchorTrackId)
-        ));
-        if (currentPosition === -1) return [];
-        return activeQueueTracks
-            .slice(currentPosition + 1)
-            .map(track => playlist.indexOf(track))
-            .filter(index => index !== -1);
+        return getSequentialPlaybackQueueIndices({
+            queueName,
+            activePlaylistId,
+            catalogTracks: playlist,
+            activeQueueTracks,
+            anchorTrackId
+        });
     }
 
     function getTrackIdsForIndices(indices) {
@@ -7861,6 +7876,114 @@ export function initMusicPlayer() {
         image.replaceWith(placeholder);
     };
     document.addEventListener('error', handleImageFallback, true);
+
+    const imageLoadIndicators = new WeakMap();
+    const loadingImages = new Set();
+    const removeImageLoadIndicator = image => {
+        const indicator = imageLoadIndicators.get(image);
+        if (!indicator) return;
+        indicator.remove();
+        imageLoadIndicators.delete(image);
+        loadingImages.delete(image);
+        imageIndicatorLayoutObserver?.unobserve(image);
+    };
+    const updateImageLoadIndicator = image => {
+        const indicator = imageLoadIndicators.get(image);
+        if (!indicator || !indicator.isConnected) return;
+        const bounds = image.getBoundingClientRect();
+        indicator.style.left = `${bounds.left}px`;
+        indicator.style.top = `${bounds.top}px`;
+        indicator.style.width = `${bounds.width}px`;
+        indicator.style.height = `${bounds.height}px`;
+        indicator.style.borderRadius = getComputedStyle(image).borderRadius;
+    };
+    const imageIndicatorLayoutObserver = 'ResizeObserver' in window
+        ? new ResizeObserver(entries => {
+            entries.forEach(entry => updateImageLoadIndicator(entry.target));
+        })
+        : null;
+    const showImageLoadIndicator = image => {
+        if (
+            !image.isConnected
+            || image.complete
+            || (!image.getAttribute('src') && !image.getAttribute('srcset'))
+            || imageLoadIndicators.has(image)
+        ) return;
+        const indicator = document.createElement('span');
+        indicator.className = 'image-load-indicator';
+        indicator.setAttribute('aria-hidden', 'true');
+        document.body.appendChild(indicator);
+        imageLoadIndicators.set(image, indicator);
+        loadingImages.add(image);
+        imageIndicatorLayoutObserver?.observe(image);
+        updateImageLoadIndicator(image);
+    };
+    const lazyImageObserver = 'IntersectionObserver' in window
+        ? new IntersectionObserver(entries => {
+            entries.forEach(entry => {
+                if (!entry.isIntersecting) return;
+                lazyImageObserver.unobserve(entry.target);
+                showImageLoadIndicator(entry.target);
+            });
+        }, { rootMargin: '120px' })
+        : null;
+    const syncImageLoadIndicator = image => {
+        if (!image.isConnected) {
+            lazyImageObserver?.unobserve(image);
+            removeImageLoadIndicator(image);
+            return;
+        }
+        if (
+            image.complete
+            || (!image.getAttribute('src') && !image.getAttribute('srcset'))
+        ) {
+            lazyImageObserver?.unobserve(image);
+            removeImageLoadIndicator(image);
+            return;
+        }
+        if (image.loading === 'lazy' && lazyImageObserver) {
+            lazyImageObserver.observe(image);
+            return;
+        }
+        showImageLoadIndicator(image);
+    };
+    const scanImageNode = (node, callback) => {
+        if (!(node instanceof Element)) return;
+        if (node instanceof HTMLImageElement) callback(node);
+        node.querySelectorAll('img').forEach(callback);
+    };
+    const imageLoadObserver = new MutationObserver(records => {
+        records.forEach(record => {
+            if (record.type === 'attributes' && record.target instanceof HTMLImageElement) {
+                syncImageLoadIndicator(record.target);
+                return;
+            }
+            record.addedNodes.forEach(node => scanImageNode(node, syncImageLoadIndicator));
+            record.removedNodes.forEach(node => scanImageNode(node, image => {
+                lazyImageObserver?.unobserve(image);
+                removeImageLoadIndicator(image);
+            }));
+        });
+    });
+    imageLoadObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['src', 'srcset'],
+        childList: true,
+        subtree: true
+    });
+    document.querySelectorAll('img').forEach(syncImageLoadIndicator);
+    const handleImageSettled = event => {
+        if (!(event.target instanceof HTMLImageElement)) return;
+        lazyImageObserver?.unobserve(event.target);
+        removeImageLoadIndicator(event.target);
+    };
+    document.addEventListener('load', handleImageSettled, true);
+    document.addEventListener('error', handleImageSettled, true);
+    const handleImageIndicatorResize = () => {
+        loadingImages.forEach(updateImageLoadIndicator);
+    };
+    window.addEventListener('resize', handleImageIndicatorResize);
+    window.addEventListener('scroll', handleImageIndicatorResize, true);
 
     async function savePlaylistsToDB(plData) {
         try {
@@ -15081,16 +15204,34 @@ export function initMusicPlayer() {
             if (sharedQueueJamActive) requestJamPlayback('previous');
             return false;
         }
+        while (
+            playbackHistory.length > 0
+            && getPlaybackHistoryTrackIndex(playbackHistory[playbackHistory.length - 1]) < 0
+        ) {
+            playbackHistory.pop();
+        }
+        const previous = playbackHistory[playbackHistory.length - 1];
+        const previousTrackIndex = getPlaybackHistoryTrackIndex(previous);
+        const hasHistoryPrevious = Boolean(previous && previousTrackIndex >= 0);
         if (!isShuffle) {
-            const currentPosition = activeQueueTracks.findIndex(track => (
-                getTrackStorageId(track) === getTrackStorageId(getCurrentTrack())
-            ));
-            const previousTrack = currentPosition > 0
-                ? activeQueueTracks[currentPosition - 1]
-                : null;
+            let previousTrack = null;
+            if (currentTrackSource === 'custom') {
+                previousTrack = hasHistoryPrevious
+                    ? null
+                    : activeQueueTracks.find(track => (
+                        getTrackStorageId(track) === String(generalQueueAnchorTrackId || '')
+                    )) || null;
+            } else {
+                const currentPosition = activeQueueTracks.findIndex(track => (
+                    getTrackStorageId(track) === getTrackStorageId(getCurrentTrack())
+                ));
+                previousTrack = currentPosition > 0
+                    ? activeQueueTracks[currentPosition - 1]
+                    : null;
+            }
             if (shouldRestartCurrentOnPrevious({
                 currentTime: audio.currentTime,
-                hasPrevious: Boolean(previousTrack)
+                hasPrevious: Boolean(previousTrack) || hasHistoryPrevious
             })) {
                 audio.currentTime = 0;
                 return true;
@@ -15110,14 +15251,6 @@ export function initMusicPlayer() {
                 }
             }
         }
-        while (
-            playbackHistory.length > 0
-            && getPlaybackHistoryTrackIndex(playbackHistory[playbackHistory.length - 1]) < 0
-        ) {
-            playbackHistory.pop();
-        }
-        const previous = playbackHistory[playbackHistory.length - 1];
-        const previousTrackIndex = getPlaybackHistoryTrackIndex(previous);
         if (!previous) {
             if (isShuffle) {
                 audio.currentTime = 0;
@@ -15588,17 +15721,24 @@ export function initMusicPlayer() {
             void requestRemotePlaybackControl('shuffle');
             return;
         }
-        const sourceQueue = activeQueueTracks.length ? activeQueueTracks : playlist;
+        const sourceQueue = queueName === 'GENERAL' && !activePlaylistId
+            ? playlist
+            : activeQueueTracks;
         const queueMatchesSource = sourceQueue.length === activeQueueTracks.length
             && sourceQueue.every((track, index) => (
                 String(track._id || track.id) === String(activeQueueTracks[index]?._id || activeQueueTracks[index]?.id)
             ));
-        if (sourceQueue.length && !queueMatchesSource) {
+        if (!queueMatchesSource) {
             activeQueueTracks = [...sourceQueue];
-            const anchorTrackId = generalQueueAnchorTrackId || String(getCurrentTrack()?._id || getCurrentTrack()?.id || '');
-            if (sourceQueue.some(track => String(track._id || track.id) === anchorTrackId)) {
-                generalQueueAnchorTrackId = anchorTrackId;
-            }
+        }
+        const currentTrackId = getTrackStorageId(getCurrentTrack());
+        const anchorTrackId = sourceQueue.some(track => (
+            getTrackStorageId(track) === currentTrackId
+        ))
+            ? currentTrackId
+            : generalQueueAnchorTrackId;
+        if (sourceQueue.some(track => getTrackStorageId(track) === anchorTrackId)) {
+            generalQueueAnchorTrackId = anchorTrackId;
         }
         isShuffle = !isShuffle;
         btnShuffle.classList.toggle('active', isShuffle);
@@ -16005,6 +16145,14 @@ export function initMusicPlayer() {
         window.removeEventListener('pagehide', handleUnload);
         document.removeEventListener('visibilitychange', handleVisibilityChange);
         document.removeEventListener('error', handleImageFallback, true);
+        document.removeEventListener('load', handleImageSettled, true);
+        document.removeEventListener('error', handleImageSettled, true);
+        imageLoadObserver.disconnect();
+        lazyImageObserver?.disconnect();
+        imageIndicatorLayoutObserver?.disconnect();
+        loadingImages.forEach(removeImageLoadIndicator);
+        window.removeEventListener('resize', handleImageIndicatorResize);
+        window.removeEventListener('scroll', handleImageIndicatorResize, true);
         window.removeEventListener('storage', handleOfflineStorageChange);
         window.removeEventListener('offline', handleOffline);
         window.removeEventListener('online', handleOnline);

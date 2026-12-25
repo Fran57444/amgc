@@ -181,6 +181,7 @@ const userSchema = new mongoose.Schema({
     queueTitle: String,
     queuePlaylistId: String,
     queueIndex: Number,
+    queueSongIds: [String],
     queueKind: String,
     queueAnchorSongId: String,
     repeatOne: Boolean,
@@ -2569,6 +2570,13 @@ app.post('/api/users/status', async (req, res) => {
             && Number(lastPlayed.queueIndex) >= 0
             ? Number(lastPlayed.queueIndex)
             : 0,
+          queueSongIds: Array.isArray(lastPlayed.queueSongIds)
+            ? lastPlayed.queueSongIds
+              .filter(songId => typeof songId === 'string')
+              .map(songId => songId.trim().slice(0, 128))
+              .filter(Boolean)
+              .slice(0, 5000)
+            : [],
           queueKind: lastPlayed.queueKind === 'upcoming' ? 'upcoming' : 'source',
           queueAnchorSongId: typeof lastPlayed.queueAnchorSongId === 'string'
             ? lastPlayed.queueAnchorSongId.slice(0, 128)

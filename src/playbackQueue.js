@@ -184,6 +184,31 @@ export function getSequentialQueueIndices(queueLength, currentIndex) {
   );
 }
 
+export function getSequentialPlaybackQueueIndices({
+  queueName,
+  activePlaylistId,
+  catalogTracks,
+  activeQueueTracks,
+  anchorTrackId
+} = {}) {
+  if (!Array.isArray(catalogTracks) || !anchorTrackId) return [];
+  const sourceQueue = queueName === 'GENERAL' && !activePlaylistId
+    ? catalogTracks
+    : activeQueueTracks;
+  if (!Array.isArray(sourceQueue)) return [];
+  const anchorPosition = sourceQueue.findIndex(track => (
+    String(track?._id || track?.id || '') === String(anchorTrackId)
+  ));
+  if (anchorPosition < 0) return [];
+  const catalogIndexByTrackId = new Map(catalogTracks.map((track, index) => [
+    String(track?._id || track?.id || ''),
+    index
+  ]));
+  return sourceQueue.slice(anchorPosition + 1)
+    .map(track => catalogIndexByTrackId.get(String(track?._id || track?.id || '')))
+    .filter(Number.isInteger);
+}
+
 export function removeQueuedTrackIds(queueIds, consumedTrackIds) {
   if (!Array.isArray(queueIds) || !Array.isArray(consumedTrackIds)) return [];
   const consumedIds = new Set(consumedTrackIds.map(String));
@@ -349,6 +374,12 @@ export function remapPlaybackHistory(history, trackIds) {
         : null;
     })
     .filter(Boolean);
+}
+
+export function appendPlaybackHistoryEntry(history, entry, maxEntries = 100) {
+  if (!entry?.track) return Array.isArray(history) ? [...history] : [];
+  const limit = Number.isSafeInteger(maxEntries) && maxEntries > 0 ? maxEntries : 100;
+  return [...(Array.isArray(history) ? history : []), entry].slice(-limit);
 }
 
 export function applyAccountQueueAdvance({
