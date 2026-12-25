@@ -7887,10 +7887,32 @@ export function initMusicPlayer() {
         loadingImages.delete(image);
         imageIndicatorLayoutObserver?.unobserve(image);
     };
+    const isImageVisible = image => {
+        if (!image.isConnected || image.getClientRects().length === 0) return false;
+        const bounds = image.getBoundingClientRect();
+        if (bounds.width <= 0 || bounds.height <= 0) return false;
+        for (let element = image; element; element = element.parentElement) {
+            const style = getComputedStyle(element);
+            if (
+                element.hidden
+                || style.display === 'none'
+                || style.visibility === 'hidden'
+                || style.visibility === 'collapse'
+                || style.contentVisibility === 'hidden'
+                || Number(style.opacity) === 0
+            ) return false;
+        }
+        return true;
+    };
     const updateImageLoadIndicator = image => {
         const indicator = imageLoadIndicators.get(image);
         if (!indicator || !indicator.isConnected) return;
+        if (!isImageVisible(image)) {
+            indicator.style.display = 'none';
+            return;
+        }
         const bounds = image.getBoundingClientRect();
+        indicator.style.display = 'grid';
         indicator.style.left = `${bounds.left}px`;
         indicator.style.top = `${bounds.top}px`;
         indicator.style.width = `${bounds.width}px`;
@@ -7904,7 +7926,7 @@ export function initMusicPlayer() {
         : null;
     const showImageLoadIndicator = image => {
         if (
-            !image.isConnected
+            !isImageVisible(image)
             || image.complete
             || (!image.getAttribute('src') && !image.getAttribute('srcset'))
             || imageLoadIndicators.has(image)
@@ -7941,6 +7963,10 @@ export function initMusicPlayer() {
             removeImageLoadIndicator(image);
             return;
         }
+        if (imageLoadIndicators.has(image)) {
+            updateImageLoadIndicator(image);
+            return;
+        }
         if (image.loading === 'lazy' && lazyImageObserver) {
             lazyImageObserver.observe(image);
             return;
@@ -7954,8 +7980,8 @@ export function initMusicPlayer() {
     };
     const imageLoadObserver = new MutationObserver(records => {
         records.forEach(record => {
-            if (record.type === 'attributes' && record.target instanceof HTMLImageElement) {
-                syncImageLoadIndicator(record.target);
+            if (record.type === 'attributes') {
+                scanImageNode(record.target, syncImageLoadIndicator);
                 return;
             }
             record.addedNodes.forEach(node => scanImageNode(node, syncImageLoadIndicator));
@@ -7967,7 +7993,7 @@ export function initMusicPlayer() {
     });
     imageLoadObserver.observe(document.documentElement, {
         attributes: true,
-        attributeFilter: ['src', 'srcset'],
+        attributeFilter: ['src', 'srcset', 'class', 'style', 'hidden', 'open'],
         childList: true,
         subtree: true
     });
