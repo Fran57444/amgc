@@ -786,6 +786,12 @@ async function fetchSpotifyLikedTracks(userId, accessToken, offset, limit = SPOT
         const rateLimitError = new Error('Spotify está limitando temporalmente la carga. Inténtalo de nuevo en un momento.');
         rateLimitError.statusCode = 429;
         rateLimitError.code = 'SPOTIFY_RATE_LIMIT';
+        rateLimitError.retryAfterMs = waitMs;
+        console.warn('Spotify limitó la carga de Me gusta.', {
+          offset,
+          retryAfterMs: waitMs,
+          retries: rateLimitRetries
+        });
         throw rateLimitError;
       }
       rateLimitRetries += 1;
@@ -3468,7 +3474,9 @@ app.get('/api/spotify/liked-tracks', async (req, res) => {
       error: isSpotifyRateLimit
         ? 'Spotify no respondió al cargar tus canciones guardadas.'
         : error.statusCode ? error.message : 'Spotify no respondió al cargar tus canciones guardadas.',
-      ...(isSpotifyRateLimit ? { code: 'SPOTIFY_RATE_LIMIT' } : {})
+      ...(isSpotifyRateLimit
+        ? { code: 'SPOTIFY_RATE_LIMIT', retryAfterMs: error.retryAfterMs }
+        : {})
     });
   }
 });

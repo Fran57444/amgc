@@ -1,6 +1,49 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fetchSpotifyLikedTracksBatch } from '../src/spotifyLikes.js';
+import {
+    fetchSpotifyLikedTracksBatch,
+    retrySpotifyLikedTracksChunk
+} from '../src/spotifyLikes.js';
+
+test('retries a Spotify rate limit after the server-requested delay', async () => {
+    let attempts = 0;
+    const waits = [];
+    const result = await retrySpotifyLikedTracksChunk(
+        async () => {
+            attempts += 1;
+            if (attempts === 1) {
+                const error = new Error('Spotify rate limited this request.');
+                error.code = 'SPOTIFY_RATE_LIMIT';
+                error.retryAfterMs = 2500;
+                throw error;
+            }
+            return { tracks: [{ id: 'one' }] };
+        },
+        milliseconds => waits.push(milliseconds),
+        async milliseconds => waits.push(milliseconds)
+    );
+
+    assert.equal(attempts, 2);
+    assert.deepEqual(waits, [2500, 2500]);
+    assert.equal(result.tracks.length, 1);
+});
+
+test('does not retry a rate limit beyond the automatic wait cap', async () => {
+    let attempts = 0;
+    const error = Object.assign(new Error('Spotify rate limited this request.'), {
+        code: 'SPOTIFY_RATE_LIMIT',
+        retryAfterMs: 60_001
+    });
+
+    await assert.rejects(
+        retrySpotifyLikedTracksChunk(async () => {
+            attempts += 1;
+            throw error;
+        }, () => {}, async () => {}),
+        error
+    );
+    assert.equal(attempts, 1);
+});
 
 test('loads a 1000-track batch as 50-track chunks and reports progress per chunk', async () => {
     const offsets = [];

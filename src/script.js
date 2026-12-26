@@ -51,7 +51,11 @@ import {
 } from './playbackState.js';
 import { getActiveLyricIndex, getLyricTransitionDuration } from './lyricsTiming.js';
 import { isSpotifyRateLimitError } from './spotifyClient.js';
-import { fetchSpotifyLikedTracksBatch, SPOTIFY_LIKED_TRACKS_CHUNK_SIZE } from './spotifyLikes.js';
+import {
+    fetchSpotifyLikedTracksBatch,
+    retrySpotifyLikedTracksChunk,
+    SPOTIFY_LIKED_TRACKS_CHUNK_SIZE
+} from './spotifyLikes.js';
 import {
     formatPlaybackRelativeTime,
     getPlaybackElapsedSeconds,
@@ -11289,17 +11293,25 @@ export function initMusicPlayer() {
                         pageSize: String(SPOTIFY_LIKED_TRACKS_CHUNK_SIZE)
                     });
                     if (refresh && firstChunk) query.set('refresh', 'true');
-                    const response = await apiFetch(
-                        `${API_URL}/spotify/liked-tracks?${query}`,
-                        { timeoutMs: 60_000 }
+                    return retrySpotifyLikedTracksChunk(
+                        async () => {
+                            const response = await apiFetch(
+                                `${API_URL}/spotify/liked-tracks?${query}`,
+                                { timeoutMs: 60_000 }
+                            );
+                            const page = await response.json().catch(() => null);
+                            if (!response.ok) {
+                                const error = new Error(page?.error || 'No se pudieron cargar tus Me gusta.');
+                                error.code = page?.code;
+                                error.retryAfterMs = Number(page?.retryAfterMs);
+                                throw error;
+                            }
+                            return page;
+                        },
+                        retryAfterMs => {
+                            spotifyLikesStatus.textContent = `Spotify pidió esperar ${Math.ceil(retryAfterMs / 1000)} s antes de reintentar.`;
+                        }
                     );
-                    const page = await response.json().catch(() => null);
-                    if (!response.ok) {
-                        const error = new Error(page?.error || 'No se pudieron cargar tus Me gusta.');
-                        error.code = page?.code;
-                        throw error;
-                    }
-                    return page;
                 },
                 (page, pageOffset) => {
                     if (offlineOnly || !navigator.onLine) {
@@ -11329,9 +11341,13 @@ export function initMusicPlayer() {
         } catch (error) {
             if (isSpotifyRateLimitError(error)) {
                 console.error('Spotify limitó temporalmente la carga de Me gusta.', error);
+                const retryAfterSeconds = Math.ceil(Number(error.retryAfterMs) / 1000);
+                const waitMessage = retryAfterSeconds > 0
+                    ? `Spotify pidió esperar ${retryAfterSeconds} s.`
+                    : 'Spotify sigue limitando las solicitudes.';
                 spotifyLikesStatus.textContent = spotifyLikedTracks.length
-                    ? `${spotifyLikedTracks.length} de ${spotifyTotal} canciones cargadas. Spotify limitó la carga; puedes reintentar con «Cargar más».`
-                    : 'Spotify está tardando en responder. Pulsa «Actualizar» para volver a intentar.';
+                    ? `${spotifyLikedTracks.length} de ${spotifyTotal} canciones cargadas. ${waitMessage} Puedes reintentar con «Cargar más».`
+                    : `${waitMessage} Pulsa «Actualizar» para volver a intentar sin desconectar AMGC.`;
                 return;
             }
             console.error('No se pudieron cargar los Me gusta de Spotify.', error);
