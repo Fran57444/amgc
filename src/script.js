@@ -51,6 +51,7 @@ import {
 } from './playbackState.js';
 import { getActiveLyricIndex, getLyricTransitionDuration } from './lyricsTiming.js';
 import { isSpotifyRateLimitError } from './spotifyClient.js';
+import { fetchSpotifyLikedTracksBatch, SPOTIFY_LIKED_TRACKS_CHUNK_SIZE } from './spotifyLikes.js';
 import {
     formatPlaybackRelativeTime,
     getPlaybackElapsedSeconds,
@@ -11273,49 +11274,63 @@ export function initMusicPlayer() {
         }
         spotifyLikedTracksLoading = true;
         const offset = append ? spotifyNextOffset : 0;
-        if (append && spotifyLoadMoreButton) spotifyLoadMoreButton.disabled = true;
-        else if (spotifyRefreshButton) spotifyRefreshButton.disabled = true;
+        if (spotifyLoadMoreButton) spotifyLoadMoreButton.disabled = true;
+        if (spotifyRefreshButton) spotifyRefreshButton.disabled = true;
         spotifyLikesStatus.textContent = append
             ? 'Cargando más canciones guardadas de Spotify...'
             : 'Cargando canciones guardadas de Spotify...';
         try {
-            const query = new URLSearchParams({ offset: String(offset) });
-            if (refresh) query.set('refresh', 'true');
-            const response = await apiFetch(`${API_URL}/spotify/liked-tracks?${query}`);
-            const page = await response.json().catch(() => null);
-            if (!response.ok) {
-                const error = new Error(page?.error || 'No se pudieron cargar tus Me gusta.');
-                error.code = page?.code;
-                throw error;
-            }
-            if (!Array.isArray(page?.tracks)) {
-                throw new Error('Spotify devolvió una lista de canciones inválida.');
-            }
-            if (offlineOnly || !navigator.onLine) return;
-            const tracks = page.tracks;
-            spotifyLikedTracks = append
-                ? [...spotifyLikedTracks, ...tracks]
-                : tracks;
-            spotifyNextOffset = Number(page.nextOffset) || offset;
-            spotifyTotal = Number(page.total) || 0;
-            spotifyHasMore = Boolean(page.hasMore);
-            spotifyLikedTracksLoaded = true;
-            if (refresh) spotifySelectedTrackIds.clear();
-            spotifySelectedTrackIds = new Set(
-                [...spotifySelectedTrackIds].filter(id => spotifyLikedTracks.some(
-                    track => track.id === id && !track.isInProgram && !track.isSuggested
-                ))
+            let firstChunk = true;
+            await fetchSpotifyLikedTracksBatch(
+                offset,
+                async pageOffset => {
+                    const query = new URLSearchParams({
+                        offset: String(pageOffset),
+                        pageSize: String(SPOTIFY_LIKED_TRACKS_CHUNK_SIZE)
+                    });
+                    if (refresh && firstChunk) query.set('refresh', 'true');
+                    const response = await apiFetch(
+                        `${API_URL}/spotify/liked-tracks?${query}`,
+                        { timeoutMs: 60_000 }
+                    );
+                    const page = await response.json().catch(() => null);
+                    if (!response.ok) {
+                        const error = new Error(page?.error || 'No se pudieron cargar tus Me gusta.');
+                        error.code = page?.code;
+                        throw error;
+                    }
+                    return page;
+                },
+                (page, pageOffset) => {
+                    if (offlineOnly || !navigator.onLine) {
+                        throw new Error('Conéctate y valida la sesión para consultar Spotify.');
+                    }
+                    if (firstChunk && refresh) spotifySelectedTrackIds.clear();
+                    spotifyLikedTracks = append || !firstChunk
+                        ? [...spotifyLikedTracks, ...page.tracks]
+                        : page.tracks;
+                    spotifyNextOffset = Number(page.nextOffset) || pageOffset;
+                    spotifyTotal = Number(page.total) || 0;
+                    spotifyHasMore = Boolean(page.hasMore);
+                    spotifyLikedTracksLoaded = true;
+                    spotifySelectedTrackIds = new Set(
+                        [...spotifySelectedTrackIds].filter(id => spotifyLikedTracks.some(
+                            track => track.id === id && !track.isInProgram && !track.isSuggested
+                        ))
+                    );
+                    renderSpotifyLikedTracks();
+                    spotifyLikesSearch.hidden = false;
+                    spotifyRefreshButton.hidden = false;
+                    spotifyLikesStatus.textContent = `${spotifyLikedTracks.length} de ${spotifyTotal} canciones cargadas.`;
+                    if (spotifyLoadMoreButton) spotifyLoadMoreButton.hidden = !spotifyHasMore;
+                    firstChunk = false;
+                }
             );
-            renderSpotifyLikedTracks();
-            spotifyLikesSearch.hidden = false;
-            spotifyRefreshButton.hidden = false;
-            spotifyLikesStatus.textContent = `${spotifyLikedTracks.length} de ${spotifyTotal} canciones cargadas.`;
-            if (spotifyLoadMoreButton) spotifyLoadMoreButton.hidden = !spotifyHasMore;
         } catch (error) {
             if (isSpotifyRateLimitError(error)) {
                 console.error('Spotify limitó temporalmente la carga de Me gusta.', error);
                 spotifyLikesStatus.textContent = spotifyLikedTracks.length
-                    ? `${spotifyLikedTracks.length} de ${spotifyTotal} canciones cargadas.`
+                    ? `${spotifyLikedTracks.length} de ${spotifyTotal} canciones cargadas. Spotify limitó la carga; puedes reintentar con «Cargar más».`
                     : 'Spotify está tardando en responder. Pulsa «Actualizar» para volver a intentar.';
                 return;
             }
@@ -11324,8 +11339,8 @@ export function initMusicPlayer() {
             showToast(spotifyLikesStatus.textContent, true);
         } finally {
             spotifyLikedTracksLoading = false;
-            if (append && spotifyLoadMoreButton) spotifyLoadMoreButton.disabled = false;
-            else if (spotifyRefreshButton) spotifyRefreshButton.disabled = false;
+            if (spotifyLoadMoreButton) spotifyLoadMoreButton.disabled = false;
+            if (spotifyRefreshButton) spotifyRefreshButton.disabled = false;
         }
     }
 

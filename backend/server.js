@@ -420,6 +420,8 @@ async function getSpotifyAccessToken(user, forceRefresh = false) {
 const SPOTIFY_TRACKS_PER_PAGE = 1000;
 const SPOTIFY_API_PAGE_SIZE = 50;
 const SPOTIFY_API_REQUEST_INTERVAL_MS = 250;
+const SPOTIFY_LIKED_TRACKS_RATE_LIMIT_RETRIES = 1;
+const SPOTIFY_LIKED_TRACKS_MAX_RETRY_WAIT_MS = 8000;
 const SPOTIFY_PLAYLIST_TRACKS_MAX = 5000;
 const SPOTIFY_PLAYLIST_SCOPES = ['playlist-read-private', 'playlist-read-collaborative'];
 const SPOTIFY_REQUIRED_SCOPES = [
@@ -743,33 +745,53 @@ async function fetchSpotifyPlaylistItems(user, playlistId, total) {
   return items.slice(0, itemCount);
 }
 
-async function fetchSpotifyLikedTracks(accessToken, offset, limit = SPOTIFY_API_PAGE_SIZE) {
-  let response;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+async function fetchSpotifyLikedTracks(userId, accessToken, offset, limit = SPOTIFY_API_PAGE_SIZE) {
+  let currentAccessToken = accessToken;
+  let refreshedAccessToken = false;
+  let rateLimitRetries = 0;
+  while (true) {
     try {
-      response = await axios.get('https://api.spotify.com/v1/me/tracks', {
-        headers: { Authorization: `Bearer ${accessToken}` },
+      const response = await axios.get('https://api.spotify.com/v1/me/tracks', {
+        headers: { Authorization: `Bearer ${currentAccessToken}` },
         params: { limit, offset },
         timeout: 15000
       });
-      break;
+      const items = Array.isArray(response.data.items) ? response.data.items : [];
+      const total = Number(response.data.total) || 0;
+      return {
+        tracks: items.map(item => item.track).filter(track => track && !track.is_local),
+        total,
+        hasMore: items.length > 0 && (Boolean(response.data.next) || offset + items.length < total),
+        nextOffset: offset + items.length
+      };
     } catch (error) {
-      if (error.response?.status !== 429 || attempt === 2) throw error;
-      const retryAfterSeconds = Number(error.response.headers?.['retry-after']);
+      if (error.response?.status === 401 && !refreshedAccessToken) {
+        currentAccessToken = await getSpotifyAccessToken({ _id: userId }, true);
+        refreshedAccessToken = true;
+        continue;
+      }
+      if (error.response?.status !== 429) throw error;
+      const retryAfter = String(error.response.headers?.['retry-after'] || '').trim();
+      const retryAfterSeconds = Number(retryAfter);
+      const retryAt = Date.parse(retryAfter);
       const waitMs = Number.isFinite(retryAfterSeconds)
-        ? Math.min(30_000, Math.max(1000, retryAfterSeconds * 1000))
-        : 1000 * (attempt + 1);
+        ? Math.max(1000, retryAfterSeconds * 1000)
+        : Number.isFinite(retryAt)
+          ? Math.max(1000, retryAt - Date.now())
+          : 1000 * (rateLimitRetries + 1);
+      if (
+        rateLimitRetries >= SPOTIFY_LIKED_TRACKS_RATE_LIMIT_RETRIES
+        || waitMs > SPOTIFY_LIKED_TRACKS_MAX_RETRY_WAIT_MS
+      ) {
+        const rateLimitError = new Error('Spotify está limitando temporalmente la carga. Inténtalo de nuevo en un momento.');
+        rateLimitError.statusCode = 429;
+        rateLimitError.code = 'SPOTIFY_RATE_LIMIT';
+        throw rateLimitError;
+      }
+      rateLimitRetries += 1;
       await new Promise(resolve => setTimeout(resolve, waitMs));
     }
   }
-  const items = response.data.items || [];
-  const total = Number(response.data.total) || 0;
-  return {
-    tracks: items.map(item => item.track).filter(track => track && !track.is_local),
-    total,
-    hasMore: items.length > 0 && (Boolean(response.data.next) || offset + items.length < total),
-    nextOffset: offset + items.length
-  };
 }
 
 const spotifyLikedTracksCache = new Map();
@@ -796,7 +818,7 @@ async function getSpotifyLikedTracksPage(userId, accessToken, offset = 0, refres
     if (pageOffset > offset) {
       await new Promise(resolve => setTimeout(resolve, SPOTIFY_API_REQUEST_INTERVAL_MS));
     }
-    const page = await fetchSpotifyLikedTracks(accessToken, pageOffset);
+    const page = await fetchSpotifyLikedTracks(userId, accessToken, pageOffset);
     tracks.push(...page.tracks);
     total = page.total;
     nextOffset = page.nextOffset;
@@ -3371,15 +3393,25 @@ app.get('/api/spotify/liked-tracks', async (req, res) => {
   try {
     const accessToken = await getSpotifyAccessToken(req.user);
     const offset = Number.parseInt(req.query.offset, 10) || 0;
-    if (offset < 0 || offset > 100_000 || offset % SPOTIFY_TRACKS_PER_PAGE !== 0) {
+    const pageSize = req.query.pageSize === undefined
+      ? SPOTIFY_TRACKS_PER_PAGE
+      : Number(req.query.pageSize);
+    if (
+      ![SPOTIFY_API_PAGE_SIZE, SPOTIFY_TRACKS_PER_PAGE].includes(pageSize)
+      || offset < 0
+      || offset > 100_000
+      || offset % pageSize !== 0
+    ) {
       return res.status(400).json({ error: 'La posición de la lista de Spotify no es válida.' });
     }
-    const page = await getSpotifyLikedTracksPage(
-      req.user._id,
-      accessToken,
-      offset,
-      req.query.refresh === 'true'
-    );
+    const page = pageSize === SPOTIFY_API_PAGE_SIZE
+      ? await fetchSpotifyLikedTracks(String(req.user._id), accessToken, offset, pageSize)
+      : await getSpotifyLikedTracksPage(
+        req.user._id,
+        accessToken,
+        offset,
+        req.query.refresh === 'true'
+      );
     const metadataPairs = page.tracks.map(track => ({
       name: (track.name || '').slice(0, 200),
       artist: track.artists?.map(artist => artist.name).filter(Boolean).join(', ').slice(0, 200) || '',
@@ -3429,13 +3461,14 @@ app.get('/api/spotify/liked-tracks', async (req, res) => {
       nextOffset: page.nextOffset
     });
   } catch (error) {
-    const statusCode = error.statusCode || (error.response ? 502 : 500);
+    const isSpotifyRateLimit = error.code === 'SPOTIFY_RATE_LIMIT';
+    const statusCode = error.statusCode || (error.response?.status === 429 ? 429 : error.response ? 502 : 500);
     console.error('No se pudieron cargar los Me gusta de Spotify.', error.message || error);
     res.status(statusCode).json({
-      error: error.response?.status === 429
+      error: isSpotifyRateLimit
         ? 'Spotify no respondió al cargar tus canciones guardadas.'
         : error.statusCode ? error.message : 'Spotify no respondió al cargar tus canciones guardadas.',
-      ...(error.response?.status === 429 ? { code: 'SPOTIFY_RATE_LIMIT' } : {})
+      ...(isSpotifyRateLimit ? { code: 'SPOTIFY_RATE_LIMIT' } : {})
     });
   }
 });
