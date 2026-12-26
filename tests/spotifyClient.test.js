@@ -45,15 +45,25 @@ test('loads 1000 liked tracks sequentially while preserving the next offset', as
     assert.equal(page.hasMore, true);
 });
 
-test('marks Spotify rate limits for console-only UI handling after retries', async t => {
+test('marks Spotify rate limits for quiet UI handling after bounded retries', async t => {
     const originalFetch = globalThis.fetch;
     t.after(() => {
         globalThis.fetch = originalFetch;
     });
 
-    let requests = 0;
-    globalThis.fetch = async () => {
-        requests += 1;
+    const attemptsByOffset = new Map();
+    globalThis.fetch = async url => {
+        const offset = Number(new URL(url).searchParams.get('offset'));
+        const attempts = attemptsByOffset.get(offset) || 0;
+        attemptsByOffset.set(offset, attempts + 1);
+        if (offset !== 0) {
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: () => null },
+                json: async () => ({ items: [], total: 0, next: null })
+            };
+        }
         return {
             ok: false,
             status: 429,
@@ -72,7 +82,7 @@ test('marks Spotify rate limits for console-only UI handling after retries', asy
             return true;
         }
     );
-    assert.equal(requests, 4);
+    assert.equal(attemptsByOffset.get(0), 3);
     assert.equal(isSpotifyRateLimitError({ status: 429, message: 'Too many requests' }), true);
     assert.equal(isSpotifyRateLimitError({ status: 429, message: 'Backend request failed' }), false);
 });

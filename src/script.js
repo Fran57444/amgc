@@ -50,7 +50,7 @@ import {
     shouldRetryPendingPlaybackTakeover
 } from './playbackState.js';
 import { getActiveLyricIndex, getLyricTransitionDuration } from './lyricsTiming.js';
-import { fetchSpotifyLikedTracksPage, isSpotifyRateLimitError } from './spotifyClient.js';
+import { isSpotifyRateLimitError } from './spotifyClient.js';
 import {
     formatPlaybackRelativeTime,
     getPlaybackElapsedSeconds,
@@ -967,10 +967,6 @@ export function initMusicPlayer() {
     let spotifyPlaylists = [];
     let spotifyPlaylistsLoaded = false;
     const spotifyPlaylistSyncs = new Set();
-    let spotifyApiAccessToken = '';
-    let spotifyApiAccessTokenExpiresAt = 0;
-    let spotifyApiAccessTokenUserId = '';
-    let spotifyApiAccessTokenRequest = null;
     let spotifyStatusCheckedAt = 0;
     let spotifyStatusRequest = null;
     let spotifyStatusRequestUserId = '';
@@ -11191,7 +11187,9 @@ export function initMusicPlayer() {
             empty.className = 'spotify-likes-empty';
             empty.textContent = spotifyLikedTracks.length
                 ? 'No hay canciones que coincidan con la búsqueda.'
-                : 'No se encontraron canciones guardadas.';
+                : spotifyLikedTracksLoaded
+                    ? 'No se encontraron canciones guardadas.'
+                    : 'Aún no se han cargado canciones de Spotify.';
             fragment.appendChild(empty);
         }
         for (const track of filteredTracks) {
@@ -11262,44 +11260,6 @@ export function initMusicPlayer() {
         if (spotifyImportButton) spotifyImportButton.hidden = !spotifySelectedTrackIds.size;
     }
 
-    async function getSpotifyApiAccessToken(forceRefresh = false) {
-        const userId = String(getStoredUser()?._id || '');
-        if (spotifyApiAccessTokenUserId !== userId) {
-            spotifyApiAccessToken = '';
-            spotifyApiAccessTokenExpiresAt = 0;
-            spotifyApiAccessTokenRequest = null;
-            spotifyApiAccessTokenUserId = userId;
-        }
-        if (!forceRefresh && spotifyApiAccessToken
-            && spotifyApiAccessTokenExpiresAt > Date.now() + 30_000) {
-            return spotifyApiAccessToken;
-        }
-        if (!forceRefresh && spotifyApiAccessTokenRequest) return spotifyApiAccessTokenRequest;
-        const tokenRequest = (async () => {
-            const query = forceRefresh ? '?refresh=true' : '';
-            const response = await apiFetch(`${API_URL}/spotify/access-token${query}`);
-            const result = await response.json().catch(() => null);
-            if (!response.ok) throw new Error(result?.error || 'No se pudo autorizar la consulta directa a Spotify.');
-            if (typeof result?.accessToken !== 'string' || !result.accessToken) {
-                throw new Error('El servidor no devolvió un token válido para Spotify.');
-            }
-            if (String(getStoredUser()?._id || '') !== userId || !spotifyIsConnected) {
-                throw new Error('La sesión cambió mientras se autorizaba Spotify.');
-            }
-            spotifyApiAccessToken = result.accessToken;
-            spotifyApiAccessTokenExpiresAt = Number(result.expiresAt) || Date.now() + 3_500_000;
-            return spotifyApiAccessToken;
-        })();
-        spotifyApiAccessTokenRequest = tokenRequest;
-        try {
-            return await tokenRequest;
-        } finally {
-            if (spotifyApiAccessTokenRequest === tokenRequest) {
-                spotifyApiAccessTokenRequest = null;
-            }
-        }
-    }
-
     async function loadSpotifyLikedTracks(refresh = false, append = false) {
         if (!spotifyIsConnected || !spotifyLikesStatus) return;
         if (offlineOnly || !navigator.onLine) {
@@ -11319,26 +11279,20 @@ export function initMusicPlayer() {
             ? 'Cargando más canciones guardadas de Spotify...'
             : 'Cargando canciones guardadas de Spotify...';
         try {
-            const page = await fetchSpotifyLikedTracksPage(offset, getSpotifyApiAccessToken);
-            if (offlineOnly || !navigator.onLine) return;
-            const statusResponse = await apiFetch(`${API_URL}/spotify/track-status`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    tracks: page.tracks.map(({ id, name, artist, primaryArtist }) => ({
-                        id,
-                        name,
-                        artist,
-                        primaryArtist
-                    }))
-                })
-            });
-            const statusResult = await statusResponse.json().catch(() => null);
-            if (!statusResponse.ok) {
-                throw new Error(statusResult?.error || 'No se pudieron comprobar las canciones del catálogo.');
+            const query = new URLSearchParams({ offset: String(offset) });
+            if (refresh) query.set('refresh', 'true');
+            const response = await apiFetch(`${API_URL}/spotify/liked-tracks?${query}`);
+            const page = await response.json().catch(() => null);
+            if (!response.ok) {
+                const error = new Error(page?.error || 'No se pudieron cargar tus Me gusta.');
+                error.code = page?.code;
+                throw error;
             }
-            const statuses = new Map((statusResult?.statuses || []).map(status => [status.id, status]));
-            const tracks = page.tracks.map(track => ({ ...track, ...statuses.get(track.id) }));
+            if (!Array.isArray(page?.tracks)) {
+                throw new Error('Spotify devolvió una lista de canciones inválida.');
+            }
+            if (offlineOnly || !navigator.onLine) return;
+            const tracks = page.tracks;
             spotifyLikedTracks = append
                 ? [...spotifyLikedTracks, ...tracks]
                 : tracks;
@@ -11362,7 +11316,7 @@ export function initMusicPlayer() {
                 console.error('Spotify limitó temporalmente la carga de Me gusta.', error);
                 spotifyLikesStatus.textContent = spotifyLikedTracks.length
                     ? `${spotifyLikedTracks.length} de ${spotifyTotal} canciones cargadas.`
-                    : '';
+                    : 'Spotify está tardando en responder. Pulsa «Actualizar» para volver a intentar.';
                 return;
             }
             console.error('No se pudieron cargar los Me gusta de Spotify.', error);
@@ -11891,11 +11845,6 @@ export function initMusicPlayer() {
                 spotifyRequiredScopesGranted = result.requiredScopesGranted === true;
                 spotifyPlaylistScopesGranted = result.playlistScopesGranted === true;
                 spotifyIdentityLinked = result.identityLinked === true;
-                if (connectionChanged || requiredScopesChanged) {
-                    spotifyApiAccessToken = '';
-                    spotifyApiAccessTokenExpiresAt = 0;
-                    spotifyApiAccessTokenRequest = null;
-                }
                 if (!result.connected) {
                     spotifyIdentityLinked = false;
                     spotifyPlaylists = [];
@@ -11903,9 +11852,7 @@ export function initMusicPlayer() {
                     spotifyPlaylistsList?.replaceChildren();
                 }
                 if (spotifyConnectButton) {
-                    spotifyConnectButton.hidden = result.connected
-                        && spotifyRequiredScopesGranted
-                        && spotifyIdentityLinked;
+                    spotifyConnectButton.hidden = result.connected && spotifyRequiredScopesGranted;
                     spotifyConnectButton.disabled = !result.configured;
                     spotifyConnectButton.textContent = result.connected
                         ? !spotifyRequiredScopesGranted
@@ -11924,8 +11871,6 @@ export function initMusicPlayer() {
                     spotifyLikesStatus.textContent = result.connected
                         ? `Conectado${result.displayName ? ` como ${result.displayName}` : ''}.${!spotifyRequiredScopesGranted
                             ? ' Actualiza los permisos para habilitar todas las funciones de Spotify.'
-                            : !spotifyIdentityLinked
-                                ? ' Actualiza la conexión para vincular Spotify con tu usuario de AMGC.'
                                 : ''}`
                         : result.configured
                             ? 'Conecta Spotify para cargar tus canciones guardadas.'

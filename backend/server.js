@@ -419,7 +419,7 @@ async function getSpotifyAccessToken(user, forceRefresh = false) {
 
 const SPOTIFY_TRACKS_PER_PAGE = 1000;
 const SPOTIFY_API_PAGE_SIZE = 50;
-const SPOTIFY_API_PAGES_PER_BATCH = 5;
+const SPOTIFY_API_REQUEST_INTERVAL_MS = 250;
 const SPOTIFY_PLAYLIST_TRACKS_MAX = 5000;
 const SPOTIFY_PLAYLIST_SCOPES = ['playlist-read-private', 'playlist-read-collaborative'];
 const SPOTIFY_REQUIRED_SCOPES = [
@@ -789,25 +789,19 @@ async function getSpotifyLikedTracksPage(userId, accessToken, offset = 0, refres
   let nextOffset = offset;
   let hasMore = true;
   for (
-    let batchOffset = offset;
-    batchOffset < offset + SPOTIFY_TRACKS_PER_PAGE && hasMore;
-    batchOffset += SPOTIFY_API_PAGE_SIZE * SPOTIFY_API_PAGES_PER_BATCH
+    let pageOffset = offset;
+    pageOffset < offset + SPOTIFY_TRACKS_PER_PAGE && hasMore;
+    pageOffset += SPOTIFY_API_PAGE_SIZE
   ) {
-    const offsets = Array.from(
-      { length: SPOTIFY_API_PAGES_PER_BATCH },
-      (_value, index) => batchOffset + index * SPOTIFY_API_PAGE_SIZE
-    );
-    const pages = await Promise.all(
-      offsets.map(pageOffset => fetchSpotifyLikedTracks(accessToken, pageOffset))
-    );
-    for (const page of pages) {
-      tracks.push(...page.tracks);
-      total = page.total;
-      nextOffset = page.nextOffset;
-      if (!page.hasMore) {
-        hasMore = false;
-        break;
-      }
+    if (pageOffset > offset) {
+      await new Promise(resolve => setTimeout(resolve, SPOTIFY_API_REQUEST_INTERVAL_MS));
+    }
+    const page = await fetchSpotifyLikedTracks(accessToken, pageOffset);
+    tracks.push(...page.tracks);
+    total = page.total;
+    nextOffset = page.nextOffset;
+    if (!page.hasMore) {
+      hasMore = false;
     }
   }
   const page = { tracks, total, hasMore, nextOffset };

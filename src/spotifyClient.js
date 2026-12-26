@@ -1,7 +1,7 @@
 const SPOTIFY_PAGE_SIZE = 50;
 const TRACK_BATCH_SIZE = 1000;
-const RATE_LIMIT_RETRIES = 3;
 const REQUEST_INTERVAL_MS = 250;
+const RATE_LIMIT_RETRIES = 2;
 const TRACK_FIELDS = 'items(track(id,name,duration_ms,is_local,artists(name),album(images(url)))),next,total';
 
 function wait(milliseconds) {
@@ -12,13 +12,13 @@ function getRetryDelay(response, retryCount) {
     const retryAfter = response.headers.get('retry-after');
     const retryAfterSeconds = Number(retryAfter);
     if (retryAfter !== null && Number.isFinite(retryAfterSeconds)) {
-        return Math.max(1000, retryAfterSeconds * 1000);
+        return Math.min(30_000, Math.max(1000, retryAfterSeconds * 1000));
     }
     const retryAt = Date.parse(retryAfter || '');
     if (Number.isFinite(retryAt)) {
-        return Math.max(1000, retryAt - Date.now());
+        return Math.min(30_000, Math.max(1000, retryAt - Date.now()));
     }
-    return 1000 * (2 ** retryCount);
+    return 1000 * (retryCount + 1);
 }
 
 async function requestSpotifyPage(offset, getAccessToken, refreshAccessToken) {
