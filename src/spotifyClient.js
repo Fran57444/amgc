@@ -67,7 +67,10 @@ async function requestSpotifyPage(offset, getAccessToken, refreshAccessToken) {
         if (!response.ok) {
             const result = await response.json().catch(() => null);
             if (response.status === 429) {
-                throw new Error('Spotify sigue limitando las solicitudes. Espera un momento y vuelve a intentarlo.');
+                const error = new Error('Spotify sigue limitando las solicitudes. Espera un momento y vuelve a intentarlo.');
+                error.status = 429;
+                error.code = 'SPOTIFY_RATE_LIMIT';
+                throw error;
             }
             throw new Error(result?.error?.message || `Spotify respondió ${response.status}.`);
         }
@@ -120,4 +123,9 @@ export async function fetchSpotifyLikedTracksPage(offset, getAccessToken) {
     }
 
     return { tracks, total, hasMore, nextOffset };
+}
+
+export function isSpotifyRateLimitError(error) {
+    return error?.code === 'SPOTIFY_RATE_LIMIT'
+        || /too many requests/i.test(error?.message || '');
 }

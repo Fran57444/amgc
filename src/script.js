@@ -50,7 +50,10 @@ import {
     shouldRetryPendingPlaybackTakeover
 } from './playbackState.js';
 import { getActiveLyricIndex, getLyricTransitionDuration } from './lyricsTiming.js';
-import { fetchSpotifyLikedTracksPage } from './spotifyClient.js';
+import {
+    fetchSpotifyLikedTracksPage,
+    isSpotifyRateLimitError
+} from './spotifyClient.js';
 import {
     formatPlaybackRelativeTime,
     getPlaybackElapsedSeconds,
@@ -11358,6 +11361,13 @@ export function initMusicPlayer() {
             spotifyLikesStatus.textContent = `${spotifyLikedTracks.length} de ${spotifyTotal} canciones cargadas.`;
             if (spotifyLoadMoreButton) spotifyLoadMoreButton.hidden = !spotifyHasMore;
         } catch (error) {
+            if (isSpotifyRateLimitError(error)) {
+                console.error('Spotify limitó temporalmente la carga de Me gusta.', error);
+                spotifyLikesStatus.textContent = spotifyLikedTracks.length
+                    ? `${spotifyLikedTracks.length} de ${spotifyTotal} canciones cargadas.`
+                    : '';
+                return;
+            }
             console.error('No se pudieron cargar los Me gusta de Spotify.', error);
             spotifyLikesStatus.textContent = error.message || 'No se pudieron cargar tus Me gusta.';
             showToast(spotifyLikesStatus.textContent, true);
