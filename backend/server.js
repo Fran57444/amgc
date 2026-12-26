@@ -419,7 +419,7 @@ async function getSpotifyAccessToken(user, forceRefresh = false) {
 
 const SPOTIFY_TRACKS_PER_PAGE = 1000;
 const SPOTIFY_API_PAGE_SIZE = 50;
-const SPOTIFY_RATE_LIMIT_RETRIES = 3;
+const SPOTIFY_API_PAGES_PER_BATCH = 5;
 const SPOTIFY_PLAYLIST_TRACKS_MAX = 5000;
 const SPOTIFY_PLAYLIST_SCOPES = ['playlist-read-private', 'playlist-read-collaborative'];
 const SPOTIFY_REQUIRED_SCOPES = [
@@ -528,25 +528,15 @@ async function requestSpotifyApi(user, path, params = {}) {
         refreshed = true;
         continue;
       }
-      if (error.response?.status !== 429 || rateLimitRetries >= SPOTIFY_RATE_LIMIT_RETRIES) throw error;
-      const waitMs = getSpotifyRetryDelay(error.response.headers?.['retry-after'], rateLimitRetries);
+      if (error.response?.status !== 429 || rateLimitRetries >= 2) throw error;
+      const retryAfterSeconds = Number(error.response.headers?.['retry-after']);
+      const waitMs = Number.isFinite(retryAfterSeconds)
+        ? Math.min(30_000, Math.max(1000, retryAfterSeconds * 1000))
+        : 1000 * (rateLimitRetries + 1);
       rateLimitRetries += 1;
       await new Promise(resolve => setTimeout(resolve, waitMs));
     }
   }
-}
-
-function getSpotifyRetryDelay(retryAfter, retryCount) {
-  const retryAfterValue = String(retryAfter ?? '').trim();
-  const retryAfterSeconds = Number(retryAfterValue);
-  if (retryAfterValue && Number.isFinite(retryAfterSeconds)) {
-    return Math.max(1000, retryAfterSeconds * 1000);
-  }
-  const retryAt = Date.parse(retryAfterValue);
-  if (Number.isFinite(retryAt)) {
-    return Math.max(1000, retryAt - Date.now());
-  }
-  return 1000 * (2 ** retryCount);
 }
 
 async function getSpotifyUserProfiles(user, spotifyIds) {
@@ -755,7 +745,7 @@ async function fetchSpotifyPlaylistItems(user, playlistId, total) {
 
 async function fetchSpotifyLikedTracks(accessToken, offset, limit = SPOTIFY_API_PAGE_SIZE) {
   let response;
-  for (let attempt = 0; attempt <= SPOTIFY_RATE_LIMIT_RETRIES; attempt += 1) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
       response = await axios.get('https://api.spotify.com/v1/me/tracks', {
         headers: { Authorization: `Bearer ${accessToken}` },
@@ -764,8 +754,11 @@ async function fetchSpotifyLikedTracks(accessToken, offset, limit = SPOTIFY_API_
       });
       break;
     } catch (error) {
-      if (error.response?.status !== 429 || attempt === SPOTIFY_RATE_LIMIT_RETRIES) throw error;
-      const waitMs = getSpotifyRetryDelay(error.response.headers?.['retry-after'], attempt);
+      if (error.response?.status !== 429 || attempt === 2) throw error;
+      const retryAfterSeconds = Number(error.response.headers?.['retry-after']);
+      const waitMs = Number.isFinite(retryAfterSeconds)
+        ? Math.min(30_000, Math.max(1000, retryAfterSeconds * 1000))
+        : 1000 * (attempt + 1);
       await new Promise(resolve => setTimeout(resolve, waitMs));
     }
   }
@@ -796,16 +789,25 @@ async function getSpotifyLikedTracksPage(userId, accessToken, offset = 0, refres
   let nextOffset = offset;
   let hasMore = true;
   for (
-    let pageOffset = offset;
-    pageOffset < offset + SPOTIFY_TRACKS_PER_PAGE && hasMore;
-    pageOffset += SPOTIFY_API_PAGE_SIZE
+    let batchOffset = offset;
+    batchOffset < offset + SPOTIFY_TRACKS_PER_PAGE && hasMore;
+    batchOffset += SPOTIFY_API_PAGE_SIZE * SPOTIFY_API_PAGES_PER_BATCH
   ) {
-    const page = await fetchSpotifyLikedTracks(accessToken, pageOffset);
-    tracks.push(...page.tracks);
-    total = page.total;
-    nextOffset = page.nextOffset;
-    if (!page.hasMore) {
-      hasMore = false;
+    const offsets = Array.from(
+      { length: SPOTIFY_API_PAGES_PER_BATCH },
+      (_value, index) => batchOffset + index * SPOTIFY_API_PAGE_SIZE
+    );
+    const pages = await Promise.all(
+      offsets.map(pageOffset => fetchSpotifyLikedTracks(accessToken, pageOffset))
+    );
+    for (const page of pages) {
+      tracks.push(...page.tracks);
+      total = page.total;
+      nextOffset = page.nextOffset;
+      if (!page.hasMore) {
+        hasMore = false;
+        break;
+      }
     }
   }
   const page = { tracks, total, hasMore, nextOffset };
@@ -3436,7 +3438,10 @@ app.get('/api/spotify/liked-tracks', async (req, res) => {
     const statusCode = error.statusCode || (error.response ? 502 : 500);
     console.error('No se pudieron cargar los Me gusta de Spotify.', error.message || error);
     res.status(statusCode).json({
-      error: error.statusCode ? error.message : 'Spotify no respondió al cargar tus canciones guardadas.'
+      error: error.response?.status === 429
+        ? 'Spotify no respondió al cargar tus canciones guardadas.'
+        : error.statusCode ? error.message : 'Spotify no respondió al cargar tus canciones guardadas.',
+      ...(error.response?.status === 429 ? { code: 'SPOTIFY_RATE_LIMIT' } : {})
     });
   }
 });
