@@ -3360,7 +3360,7 @@ app.get('/api/spotify/callback', async (req, res) => {
       refreshTokenEncrypted: encryptSpotifyRefreshToken(tokenResponse.data.refresh_token),
       scopes: typeof tokenResponse.data.scope === 'string'
         ? tokenResponse.data.scope.split(/\s+/).filter(Boolean)
-        : [],
+        : [...SPOTIFY_REQUIRED_SCOPES],
       profileId: spotifyProfileId || user.spotify?.profileId || ''
     };
     await user.save();
