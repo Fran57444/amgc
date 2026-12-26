@@ -241,6 +241,40 @@ const userSchema = new mongoose.Schema({
 
 const User = mongoose.model('User', userSchema);
 
+const spotifyLikedTracksCachePageSchema = new mongoose.Schema({
+  userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  snapshotId: { type: String, required: true },
+  offset: { type: Number, required: true },
+  pageSize: { type: Number, required: true },
+  tracks: { type: [mongoose.Schema.Types.Mixed], default: [] },
+  trackOffsets: { type: [Number], default: [] },
+  total: { type: Number, default: 0 },
+  hasMore: { type: Boolean, default: false },
+  nextOffset: { type: Number, default: 0 }
+}, { timestamps: true });
+spotifyLikedTracksCachePageSchema.index(
+  { userId: 1, snapshotId: 1, offset: 1, pageSize: 1 },
+  { unique: true }
+);
+const SpotifyLikedTracksCachePage = mongoose.models.SpotifyLikedTracksCachePage
+  || mongoose.model('SpotifyLikedTracksCachePage', spotifyLikedTracksCachePageSchema);
+
+const spotifyLikedTracksCacheStateSchema = new mongoose.Schema({
+  userId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    required: true,
+    unique: true
+  },
+  activeSnapshotId: { type: String, default: '' },
+  pendingSnapshotId: { type: String, default: '' },
+  total: { type: Number, default: 0 },
+  completedAt: Date,
+  quotaRetryAfterAt: Date
+}, { timestamps: true });
+const SpotifyLikedTracksCacheState = mongoose.models.SpotifyLikedTracksCacheState
+  || mongoose.model('SpotifyLikedTracksCacheState', spotifyLikedTracksCacheStateSchema);
+
 const playbackDeviceSchema = new mongoose.Schema({
   userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   deviceId: { type: String, required: true },
@@ -758,8 +792,17 @@ async function fetchSpotifyLikedTracks(userId, accessToken, offset, limit = SPOT
       });
       const items = Array.isArray(response.data.items) ? response.data.items : [];
       const total = Number(response.data.total) || 0;
+      const tracks = [];
+      const trackOffsets = [];
+      items.forEach((item, index) => {
+        if (item?.track && !item.track.is_local) {
+          tracks.push(item.track);
+          trackOffsets.push(offset + index);
+        }
+      });
       return {
-        tracks: items.map(item => item.track).filter(track => track && !track.is_local),
+        tracks,
+        trackOffsets,
         total,
         hasMore: items.length > 0 && (Boolean(response.data.next) || offset + items.length < total),
         nextOffset: offset + items.length
@@ -779,6 +822,20 @@ async function fetchSpotifyLikedTracks(userId, accessToken, offset, limit = SPOT
         : Number.isFinite(retryAt)
           ? Math.max(1000, retryAt - Date.now())
           : 1000 * (rateLimitRetries + 1);
+      const spotifyReason = error.response?.data?.error?.reason || '';
+      if (spotifyReason === 'QUOTA_EXCEEDED') {
+        const quotaError = new Error('Spotify agotó la cuota de solicitudes de la aplicación.');
+        quotaError.statusCode = 429;
+        quotaError.code = 'SPOTIFY_QUOTA_EXCEEDED';
+        quotaError.retryAfterMs = waitMs;
+        quotaError.spotifyReason = spotifyReason;
+        console.warn('Spotify agotó la cuota de Me gusta.', {
+          offset,
+          reason: spotifyReason,
+          retryAfterMs: waitMs
+        });
+        throw quotaError;
+      }
       if (
         rateLimitRetries >= SPOTIFY_LIKED_TRACKS_RATE_LIMIT_RETRIES
         || waitMs > SPOTIFY_LIKED_TRACKS_MAX_RETRY_WAIT_MS
@@ -789,6 +846,7 @@ async function fetchSpotifyLikedTracks(userId, accessToken, offset, limit = SPOT
         rateLimitError.retryAfterMs = waitMs;
         console.warn('Spotify limitó la carga de Me gusta.', {
           offset,
+          reason: spotifyReason || null,
           retryAfterMs: waitMs,
           retries: rateLimitRetries
         });
@@ -802,6 +860,225 @@ async function fetchSpotifyLikedTracks(userId, accessToken, offset, limit = SPOT
 
 const spotifyLikedTracksCache = new Map();
 
+function getSpotifyLikedTracksCacheItem(track) {
+  return {
+    id: track.id,
+    name: track.name,
+    artists: (track.artists || []).map(artist => ({ name: artist?.name || '' })),
+    album: {
+      name: track.album?.name || '',
+      images: track.album?.images?.[0]?.url
+        ? [{ url: track.album.images[0].url }]
+        : []
+    },
+    external_urls: {
+      spotify: track.external_urls?.spotify || ''
+    }
+  };
+}
+
+async function getSpotifyLikedTracksCachePage(userId, offset, pageSize, requestedSnapshotId, refresh) {
+  let state = await SpotifyLikedTracksCacheState.findOne({ userId }).lean();
+  if (refresh && offset !== 0) {
+    const error = new Error('La actualización de Me gusta debe comenzar desde el inicio.');
+    error.statusCode = 400;
+    throw error;
+  }
+  if (refresh && state?.quotaRetryAfterAt && state.quotaRetryAfterAt > new Date()) {
+    const error = new Error('Spotify agotó la cuota de solicitudes de la aplicación.');
+    error.statusCode = 429;
+    error.code = 'SPOTIFY_QUOTA_EXCEEDED';
+    error.spotifyReason = 'QUOTA_EXCEEDED';
+    error.retryAfterMs = state.quotaRetryAfterAt.getTime() - Date.now();
+    throw error;
+  }
+  let snapshotId = requestedSnapshotId;
+
+  if (refresh) {
+    const previousPendingSnapshotId = state?.pendingSnapshotId;
+    snapshotId = randomBytes(16).toString('hex');
+    await SpotifyLikedTracksCacheState.findOneAndUpdate(
+      { userId },
+      { $set: { pendingSnapshotId: snapshotId } },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+    if (previousPendingSnapshotId
+      && previousPendingSnapshotId !== state?.activeSnapshotId
+      && previousPendingSnapshotId !== snapshotId) {
+      await SpotifyLikedTracksCachePage.deleteMany({
+        userId,
+        snapshotId: previousPendingSnapshotId
+      });
+    }
+    state = await SpotifyLikedTracksCacheState.findOne({ userId }).lean();
+  } else if (!snapshotId) {
+    snapshotId = state?.activeSnapshotId || state?.pendingSnapshotId || '';
+  }
+
+  if (!snapshotId) {
+    snapshotId = randomBytes(16).toString('hex');
+    await SpotifyLikedTracksCacheState.findOneAndUpdate(
+      { userId },
+      { $set: { pendingSnapshotId: snapshotId } },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+    state = await SpotifyLikedTracksCacheState.findOne({ userId }).lean();
+  }
+
+  if (!/^[a-f0-9]{32}$/.test(snapshotId)
+    || (snapshotId !== state?.activeSnapshotId && snapshotId !== state?.pendingSnapshotId)) {
+    const error = new Error('La copia de Spotify cambió. Actualiza la lista e inténtalo de nuevo.');
+    error.statusCode = 409;
+    throw error;
+  }
+
+  const cachedPage = await SpotifyLikedTracksCachePage.findOne({
+    userId,
+    snapshotId,
+    offset,
+    pageSize
+  }).lean();
+  if (cachedPage) {
+    return {
+      page: cachedPage,
+      snapshotId,
+      fromCache: true
+    };
+  }
+
+  if (state?.quotaRetryAfterAt && state.quotaRetryAfterAt > new Date()) {
+    const error = new Error('Spotify agotó la cuota de solicitudes de la aplicación.');
+    error.statusCode = 429;
+    error.code = 'SPOTIFY_QUOTA_EXCEEDED';
+    error.spotifyReason = 'QUOTA_EXCEEDED';
+    error.retryAfterMs = state.quotaRetryAfterAt.getTime() - Date.now();
+    throw error;
+  }
+
+  if (snapshotId === state.activeSnapshotId && state.completedAt) {
+    if (offset >= state.total) {
+      return {
+        page: {
+          tracks: [],
+          total: state.total,
+          hasMore: false,
+          nextOffset: offset
+        },
+        snapshotId,
+        fromCache: true
+      };
+    }
+    const error = new Error('Falta una página de la copia guardada de Spotify. Actualiza la lista para reconstruirla.');
+    error.statusCode = 503;
+    throw error;
+  }
+
+  return { page: null, snapshotId, fromCache: false };
+}
+
+async function saveSpotifyLikedTracksCachePage(userId, snapshotId, offset, pageSize, page) {
+  await SpotifyLikedTracksCachePage.updateOne(
+    { userId, snapshotId, offset, pageSize },
+    {
+      $set: {
+        tracks: page.tracks.map(getSpotifyLikedTracksCacheItem),
+        trackOffsets: page.trackOffsets,
+        total: page.total,
+        hasMore: page.hasMore,
+        nextOffset: page.nextOffset
+      }
+    },
+    { upsert: true }
+  );
+
+  const update = page.hasMore
+    ? {
+      pendingSnapshotId: snapshotId,
+      total: page.total
+    }
+    : {
+      activeSnapshotId: snapshotId,
+      pendingSnapshotId: '',
+      total: page.total,
+      completedAt: new Date(),
+      quotaRetryAfterAt: null
+    };
+  const result = await SpotifyLikedTracksCacheState.updateOne(
+    {
+      userId,
+      $or: [{ pendingSnapshotId: snapshotId }, { activeSnapshotId: snapshotId }]
+    },
+    { $set: update }
+  );
+  if (!result.matchedCount) {
+    await SpotifyLikedTracksCachePage.deleteOne({ userId, snapshotId, offset, pageSize });
+    const error = new Error('La copia de Spotify cambió durante la carga. Vuelve a actualizar la lista.');
+    error.statusCode = 409;
+    throw error;
+  }
+
+  if (!page.hasMore) {
+    await SpotifyLikedTracksCachePage.deleteMany({
+      userId,
+      snapshotId: { $ne: snapshotId }
+    });
+  }
+}
+
+async function getSpotifyLikedTracksCacheBatch(userId, offset, snapshotId, firstPage, getAccessToken) {
+  const tracks = [];
+  const trackOffsets = [];
+  const batchEndOffset = offset + SPOTIFY_TRACKS_PER_PAGE;
+  let pageOffset = offset;
+  let page = firstPage;
+  let accessToken = '';
+  let total = 0;
+  let nextOffset = offset;
+  let hasMore = true;
+
+  while (pageOffset < batchEndOffset && hasMore) {
+    if (!page) {
+      const cached = await getSpotifyLikedTracksCachePage(
+        userId,
+        pageOffset,
+        SPOTIFY_API_PAGE_SIZE,
+        snapshotId,
+        false
+      );
+      page = cached.page;
+      if (!page) {
+        if (pageOffset > offset) {
+          await new Promise(resolve => setTimeout(resolve, SPOTIFY_API_REQUEST_INTERVAL_MS));
+        }
+        if (!accessToken) accessToken = await getAccessToken();
+        page = await fetchSpotifyLikedTracks(userId, accessToken, pageOffset);
+        await saveSpotifyLikedTracksCachePage(
+          userId,
+          snapshotId,
+          pageOffset,
+          SPOTIFY_API_PAGE_SIZE,
+          page
+        );
+      }
+    }
+
+    tracks.push(...page.tracks);
+    trackOffsets.push(...page.trackOffsets);
+    total = page.total;
+    nextOffset = page.nextOffset;
+    hasMore = page.hasMore;
+    if (hasMore) {
+      if (!Number.isInteger(nextOffset) || nextOffset <= pageOffset) {
+        throw new Error('Spotify no avanzó al cargar la lista. Inténtalo de nuevo.');
+      }
+      pageOffset = nextOffset;
+      page = null;
+    }
+  }
+
+  return { tracks, trackOffsets, total, hasMore, nextOffset };
+}
+
 async function getSpotifyLikedTracksPage(userId, accessToken, offset = 0, refresh = false) {
   const cacheKey = String(userId);
   let cached = spotifyLikedTracksCache.get(cacheKey);
@@ -813,6 +1090,7 @@ async function getSpotifyLikedTracksPage(userId, accessToken, offset = 0, refres
   if (cachedPage) return cachedPage;
 
   const tracks = [];
+  const trackOffsets = [];
   let total = 0;
   let nextOffset = offset;
   let hasMore = true;
@@ -826,13 +1104,14 @@ async function getSpotifyLikedTracksPage(userId, accessToken, offset = 0, refres
     }
     const page = await fetchSpotifyLikedTracks(userId, accessToken, pageOffset);
     tracks.push(...page.tracks);
+    trackOffsets.push(...page.trackOffsets);
     total = page.total;
     nextOffset = page.nextOffset;
     if (!page.hasMore) {
       hasMore = false;
     }
   }
-  const page = { tracks, total, hasMore, nextOffset };
+  const page = { tracks, trackOffsets, total, hasMore, nextOffset };
   const now = Date.now();
   for (const [key, entry] of spotifyLikedTracksCache) {
     if (now - entry.cachedAt >= 60_000) spotifyLikedTracksCache.delete(key);
@@ -2472,7 +2751,9 @@ app.delete('/api/users/:id', async (req, res) => {
     await Promise.all([
       User.updateMany({ friends: user._id }, { $pull: { friends: user._id } }),
       Playlist.updateMany({ sharedWith: user._id }, { $pull: { sharedWith: user._id } }),
-      PlaybackDevice.deleteMany({ userId: user._id })
+      PlaybackDevice.deleteMany({ userId: user._id }),
+      SpotifyLikedTracksCachePage.deleteMany({ userId: user._id }),
+      SpotifyLikedTracksCacheState.deleteOne({ userId: user._id })
     ]);
     realtimeIo?.to(`user:${user._id}`).emit('accountRemoved');
     for (const friend of affectedFriends) {
@@ -3388,6 +3669,10 @@ app.get('/api/spotify/callback', async (req, res) => {
     await user.save();
     spotifyLikedTracksCache.delete(String(user._id));
     spotifyAccessTokenCache.delete(String(user._id));
+    await Promise.all([
+      SpotifyLikedTracksCachePage.deleteMany({ userId: user._id }),
+      SpotifyLikedTracksCacheState.deleteOne({ userId: user._id })
+    ]);
     return redirectToApp('connected');
   } catch (error) {
     console.error('No se pudo completar la conexión con Spotify.', error.message || error);
@@ -3397,7 +3682,6 @@ app.get('/api/spotify/callback', async (req, res) => {
 
 app.get('/api/spotify/liked-tracks', async (req, res) => {
   try {
-    const accessToken = await getSpotifyAccessToken(req.user);
     const offset = Number.parseInt(req.query.offset, 10) || 0;
     const pageSize = req.query.pageSize === undefined
       ? SPOTIFY_TRACKS_PER_PAGE
@@ -3410,14 +3694,41 @@ app.get('/api/spotify/liked-tracks', async (req, res) => {
     ) {
       return res.status(400).json({ error: 'La posición de la lista de Spotify no es válida.' });
     }
-    const page = pageSize === SPOTIFY_API_PAGE_SIZE
-      ? await fetchSpotifyLikedTracks(String(req.user._id), accessToken, offset, pageSize)
-      : await getSpotifyLikedTracksPage(
+    const spotifyLink = await User.exists({
+      _id: req.user._id,
+      'spotify.refreshTokenEncrypted': { $exists: true, $ne: '' }
+    });
+    if (!spotifyLink) {
+      return res.status(401).json({ error: 'Conecta Spotify para cargar tus canciones guardadas.' });
+    }
+    res.set('Cache-Control', 'private, no-store');
+    const snapshot = await getSpotifyLikedTracksCachePage(
+      req.user._id,
+      offset,
+      Math.min(pageSize, SPOTIFY_API_PAGE_SIZE),
+      typeof req.query.snapshotId === 'string' ? req.query.snapshotId : '',
+      req.query.refresh === 'true'
+    );
+    let page = snapshot.page;
+    if (pageSize === SPOTIFY_TRACKS_PER_PAGE) {
+      page = await getSpotifyLikedTracksCacheBatch(
         req.user._id,
-        accessToken,
         offset,
-        req.query.refresh === 'true'
+        snapshot.snapshotId,
+        page,
+        () => getSpotifyAccessToken(req.user)
       );
+    } else if (!page) {
+      const accessToken = await getSpotifyAccessToken(req.user);
+      page = await fetchSpotifyLikedTracks(String(req.user._id), accessToken, offset, pageSize);
+      await saveSpotifyLikedTracksCachePage(
+        req.user._id,
+        snapshot.snapshotId,
+        offset,
+        pageSize,
+        page
+      );
+    }
     const metadataPairs = page.tracks.map(track => ({
       name: (track.name || '').slice(0, 200),
       artist: track.artists?.map(artist => artist.name).filter(Boolean).join(', ').slice(0, 200) || '',
@@ -3444,6 +3755,7 @@ app.get('/api/spotify/liked-tracks', async (req, res) => {
     const suggestedSongsByArtist = groupSongsByArtist(existingSuggestions);
     const suggestedTrackIds = new Set(existingSuggestions.map(item => item.spotifyTrackId).filter(Boolean));
     res.json({
+      snapshotId: snapshot.snapshotId,
       tracks: page.tracks.map(track => {
         const artist = track.artists?.map(item => item.name).filter(Boolean).join(', ') || 'Artista desconocido';
         const primaryArtist = track.artists?.find(item => item?.name)?.name || '';
@@ -3467,15 +3779,29 @@ app.get('/api/spotify/liked-tracks', async (req, res) => {
       nextOffset: page.nextOffset
     });
   } catch (error) {
-    const isSpotifyRateLimit = error.code === 'SPOTIFY_RATE_LIMIT';
+    const isSpotifyLimit = [
+      'SPOTIFY_RATE_LIMIT',
+      'SPOTIFY_QUOTA_EXCEEDED'
+    ].includes(error.code);
+    if (error.code === 'SPOTIFY_QUOTA_EXCEEDED') {
+      await SpotifyLikedTracksCacheState.updateOne(
+        { userId: req.user._id },
+        { $set: { quotaRetryAfterAt: new Date(Date.now() + error.retryAfterMs) } },
+        { upsert: true }
+      );
+    }
     const statusCode = error.statusCode || (error.response?.status === 429 ? 429 : error.response ? 502 : 500);
     console.error('No se pudieron cargar los Me gusta de Spotify.', error.message || error);
     res.status(statusCode).json({
-      error: isSpotifyRateLimit
-        ? 'Spotify no respondió al cargar tus canciones guardadas.'
+      error: isSpotifyLimit
+        ? error.message
         : error.statusCode ? error.message : 'Spotify no respondió al cargar tus canciones guardadas.',
-      ...(isSpotifyRateLimit
-        ? { code: 'SPOTIFY_RATE_LIMIT', retryAfterMs: error.retryAfterMs }
+      ...(isSpotifyLimit
+        ? {
+          code: error.code,
+          retryAfterMs: error.retryAfterMs,
+          reason: error.spotifyReason || undefined
+        }
         : {})
     });
   }
@@ -4139,6 +4465,10 @@ app.post('/api/spotify/disconnect', async (req, res) => {
     await User.findByIdAndUpdate(req.user._id, { $unset: { spotify: 1 } });
     spotifyLikedTracksCache.delete(String(req.user._id));
     spotifyAccessTokenCache.delete(String(req.user._id));
+    await Promise.all([
+      SpotifyLikedTracksCachePage.deleteMany({ userId: req.user._id }),
+      SpotifyLikedTracksCacheState.deleteOne({ userId: req.user._id })
+    ]);
     res.json({ success: true });
   } catch (error) {
     console.error('No se pudo desconectar Spotify.', error);

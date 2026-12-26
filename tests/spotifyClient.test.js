@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     fetchSpotifyLikedTracksPage,
+    isSpotifyDailyQuotaError,
     isSpotifyRateLimitError
 } from '../src/spotifyClient.js';
 
@@ -84,5 +85,9 @@ test('marks Spotify rate limits for quiet UI handling after bounded retries', as
     );
     assert.equal(attemptsByOffset.get(0), 3);
     assert.equal(isSpotifyRateLimitError({ status: 429, message: 'Too many requests' }), true);
+    assert.equal(isSpotifyRateLimitError({ code: 'SPOTIFY_QUOTA_EXCEEDED' }), true);
     assert.equal(isSpotifyRateLimitError({ status: 429, message: 'Backend request failed' }), false);
+    assert.equal(isSpotifyDailyQuotaError({ code: 'SPOTIFY_QUOTA_EXCEEDED' }), true);
+    assert.equal(isSpotifyDailyQuotaError({ retryAfterMs: 33_144_000 }), true);
+    assert.equal(isSpotifyDailyQuotaError({ retryAfterMs: 60_000 }), false);
 });

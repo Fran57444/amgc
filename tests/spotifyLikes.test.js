@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     fetchSpotifyLikedTracksBatch,
+    formatSpotifyQuotaWait,
+    formatSpotifyWait,
     retrySpotifyLikedTracksChunk
 } from '../src/spotifyLikes.js';
 
@@ -45,9 +47,32 @@ test('does not retry a rate limit beyond the automatic wait cap', async () => {
     assert.equal(attempts, 1);
 });
 
-test('loads a 1000-track batch as 50-track chunks and reports progress per chunk', async () => {
+test('does not automatically retry Spotify quota exhaustion', async () => {
+    let attempts = 0;
+    await assert.rejects(
+        retrySpotifyLikedTracksChunk(async () => {
+            attempts += 1;
+            const error = new Error('Spotify quota exceeded');
+            error.code = 'SPOTIFY_QUOTA_EXCEEDED';
+            error.retryAfterMs = 33_144_000;
+            throw error;
+        }, () => {
+            throw new Error('Quota errors must not schedule an automatic retry.');
+        }),
+        { code: 'SPOTIFY_QUOTA_EXCEEDED' }
+    );
+    assert.equal(attempts, 1);
+});
+
+test('formats long Spotify quota wait times without a unit-conversion loss', () => {
+    assert.equal(formatSpotifyWait(33_144_000), '9 h 12 min 24 s');
+    assert.equal(formatSpotifyWait(2000), '2 s');
+    assert.equal(formatSpotifyQuotaWait(33_144_000), '9 horas 12 minutos');
+});
+
+test('loads 50-track chunks but delivers a complete 1000-track batch once', async () => {
     const offsets = [];
-    const progress = [];
+    const deliveredBatches = [];
     const result = await fetchSpotifyLikedTracksBatch(
         0,
         async offset => {
@@ -59,16 +84,19 @@ test('loads a 1000-track batch as 50-track chunks and reports progress per chunk
                 nextOffset: offset + 50
             };
         },
-        (_page, offset) => progress.push(offset)
+        (page, offset) => deliveredBatches.push({ page, offset })
     );
 
     assert.deepEqual(offsets, Array.from({ length: 20 }, (_value, index) => index * 50));
-    assert.deepEqual(progress, offsets);
+    assert.equal(deliveredBatches.length, 1);
+    assert.equal(deliveredBatches[0].offset, 0);
+    assert.equal(deliveredBatches[0].page.tracks.length, 1000);
+    assert.equal(result.tracks.length, 1000);
     assert.equal(result.nextOffset, 1000);
     assert.equal(result.hasMore, true);
 });
 
-test('keeps already delivered chunks when a later chunk fails', async () => {
+test('does not deliver an incomplete batch when a later chunk fails', async () => {
     const deliveredOffsets = [];
     await assert.rejects(
         fetchSpotifyLikedTracksBatch(
@@ -86,7 +114,7 @@ test('keeps already delivered chunks when a later chunk fails', async () => {
         ),
         /temporary failure/
     );
-    assert.deepEqual(deliveredOffsets, [0, 50]);
+    assert.deepEqual(deliveredOffsets, []);
 });
 
 test('stops at the Spotify total without requesting empty chunks', async () => {
@@ -107,4 +135,5 @@ test('stops at the Spotify total without requesting empty chunks', async () => {
 
     assert.deepEqual(offsets, [0]);
     assert.equal(result.nextOffset, 1);
+    assert.deepEqual(result.tracks, [{ id: 'one' }]);
 });

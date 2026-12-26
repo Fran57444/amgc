@@ -50,9 +50,11 @@ import {
     shouldRetryPendingPlaybackTakeover
 } from './playbackState.js';
 import { getActiveLyricIndex, getLyricTransitionDuration } from './lyricsTiming.js';
-import { isSpotifyRateLimitError } from './spotifyClient.js';
+import { isSpotifyDailyQuotaError, isSpotifyRateLimitError } from './spotifyClient.js';
 import {
     fetchSpotifyLikedTracksBatch,
+    formatSpotifyQuotaWait,
+    formatSpotifyWait,
     retrySpotifyLikedTracksChunk,
     SPOTIFY_LIKED_TRACKS_CHUNK_SIZE
 } from './spotifyLikes.js';
@@ -965,6 +967,7 @@ export function initMusicPlayer() {
     let spotifyPlaylistScopesGranted = false;
     let spotifyIdentityLinked = false;
     let spotifyNextOffset = 0;
+    let spotifyLikedTracksSnapshotId = '';
     let spotifyTotal = 0;
     let spotifyHasMore = false;
     let spotifyLikedTracksLoaded = false;
@@ -11285,6 +11288,7 @@ export function initMusicPlayer() {
             : 'Cargando canciones guardadas de Spotify...';
         try {
             let firstChunk = true;
+            let refreshStarted = false;
             await fetchSpotifyLikedTracksBatch(
                 offset,
                 async pageOffset => {
@@ -11292,7 +11296,12 @@ export function initMusicPlayer() {
                         offset: String(pageOffset),
                         pageSize: String(SPOTIFY_LIKED_TRACKS_CHUNK_SIZE)
                     });
-                    if (refresh && firstChunk) query.set('refresh', 'true');
+                    if (refresh && !refreshStarted) {
+                        query.set('refresh', 'true');
+                        refreshStarted = true;
+                    } else if (spotifyLikedTracksSnapshotId) {
+                        query.set('snapshotId', spotifyLikedTracksSnapshotId);
+                    }
                     return retrySpotifyLikedTracksChunk(
                         async () => {
                             const response = await apiFetch(
@@ -11303,8 +11312,12 @@ export function initMusicPlayer() {
                             if (!response.ok) {
                                 const error = new Error(page?.error || 'No se pudieron cargar tus Me gusta.');
                                 error.code = page?.code;
+                                error.reason = page?.reason;
                                 error.retryAfterMs = Number(page?.retryAfterMs);
                                 throw error;
+                            }
+                            if (typeof page?.snapshotId === 'string') {
+                                spotifyLikedTracksSnapshotId = page.snapshotId;
                             }
                             return page;
                         },
@@ -11341,13 +11354,15 @@ export function initMusicPlayer() {
         } catch (error) {
             if (isSpotifyRateLimitError(error)) {
                 console.error('Spotify limitó temporalmente la carga de Me gusta.', error);
-                const retryAfterSeconds = Math.ceil(Number(error.retryAfterMs) / 1000);
-                const waitMessage = retryAfterSeconds > 0
-                    ? `Spotify pidió esperar ${retryAfterSeconds} s.`
-                    : 'Spotify sigue limitando las solicitudes.';
+                const waitMessage = error.retryAfterMs
+                    ? `Spotify pide esperar ${formatSpotifyWait(error.retryAfterMs)}.`
+                    : '';
+                const quotaMessage = isSpotifyDailyQuotaError(error)
+                    ? `Cuota diaria de Spotify excedida. Espera ${formatSpotifyQuotaWait(error.retryAfterMs)}.`
+                    : `${waitMessage || 'Spotify sigue limitando las solicitudes.'}`;
                 spotifyLikesStatus.textContent = spotifyLikedTracks.length
-                    ? `${spotifyLikedTracks.length} de ${spotifyTotal} canciones cargadas. ${waitMessage} Puedes reintentar con «Cargar más».`
-                    : `${waitMessage} Pulsa «Actualizar» para volver a intentar sin desconectar AMGC.`;
+                    ? `${spotifyLikedTracks.length} de ${spotifyTotal} canciones cargadas. ${quotaMessage}`
+                    : quotaMessage;
                 return;
             }
             console.error('No se pudieron cargar los Me gusta de Spotify.', error);
@@ -11850,6 +11865,7 @@ export function initMusicPlayer() {
         if (spotifyStatusUserId !== userId) {
             spotifyStatusUserId = userId;
             spotifyStatusCheckedAt = 0;
+            spotifyLikedTracksSnapshotId = '';
         }
         if (spotifyStatusRequest && spotifyStatusRequestUserId === userId) return spotifyStatusRequest;
         if (!loadTracks && Date.now() - spotifyStatusCheckedAt < SPOTIFY_STATUS_CACHE_MS) return;
@@ -11983,6 +11999,7 @@ export function initMusicPlayer() {
             spotifyLikedTracks = [];
             spotifySelectedTrackIds.clear();
             spotifyNextOffset = 0;
+            spotifyLikedTracksSnapshotId = '';
             spotifyTotal = 0;
             spotifyHasMore = false;
             spotifyLikedTracksLoaded = false;

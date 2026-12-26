@@ -8,6 +8,27 @@ function wait(milliseconds) {
     return new Promise(resolve => setTimeout(resolve, milliseconds));
 }
 
+export function formatSpotifyWait(retryAfterMs) {
+    let remainingSeconds = Math.max(0, Math.ceil(Number(retryAfterMs) / 1000));
+    const hours = Math.floor(remainingSeconds / 3600);
+    remainingSeconds %= 3600;
+    const minutes = Math.floor(remainingSeconds / 60);
+    const seconds = remainingSeconds % 60;
+    return [
+        hours ? `${hours} h` : '',
+        minutes ? `${minutes} min` : '',
+        seconds ? `${seconds} s` : ''
+    ].filter(Boolean).join(' ') || 'unos segundos';
+}
+
+export function formatSpotifyQuotaWait(retryAfterMs) {
+    const waitMs = Number(retryAfterMs);
+    const totalMinutes = Math.max(1, Number.isFinite(waitMs) ? Math.floor(waitMs / 60_000) : 1);
+    const hours = Math.floor(totalMinutes / 60);
+    const minutes = totalMinutes % 60;
+    return `${hours} ${hours === 1 ? 'hora' : 'horas'} ${minutes} ${minutes === 1 ? 'minuto' : 'minutos'}`;
+}
+
 export async function retrySpotifyLikedTracksChunk(fetchChunk, onWait, waitForRetry = wait) {
     let retries = 0;
     while (true) {
@@ -34,6 +55,7 @@ export async function retrySpotifyLikedTracksChunk(fetchChunk, onWait, waitForRe
 export async function fetchSpotifyLikedTracksBatch(offset, fetchChunk, onChunk) {
     let pageOffset = offset;
     let finalPage = null;
+    const tracks = [];
     const batchEndOffset = offset + SPOTIFY_LIKED_TRACKS_BATCH_SIZE;
 
     while (pageOffset < batchEndOffset) {
@@ -42,7 +64,7 @@ export async function fetchSpotifyLikedTracksBatch(offset, fetchChunk, onChunk) 
         if (!Array.isArray(page?.tracks)) {
             throw new Error('Spotify devolvió una lista de canciones inválida.');
         }
-        await onChunk(page, pageOffset);
+        tracks.push(...page.tracks);
         finalPage = page;
         if (!page.hasMore) break;
 
@@ -53,5 +75,7 @@ export async function fetchSpotifyLikedTracksBatch(offset, fetchChunk, onChunk) 
         pageOffset = nextOffset;
     }
 
-    return finalPage;
+    const batch = { ...finalPage, tracks };
+    await onChunk(batch, offset);
+    return batch;
 }

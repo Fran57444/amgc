@@ -127,5 +127,12 @@ export async function fetchSpotifyLikedTracksPage(offset, getAccessToken) {
 
 export function isSpotifyRateLimitError(error) {
     return error?.code === 'SPOTIFY_RATE_LIMIT'
+        || error?.code === 'SPOTIFY_QUOTA_EXCEEDED'
         || /too many requests/i.test(error?.message || '');
+}
+
+export function isSpotifyDailyQuotaError(error) {
+    const retryAfterMs = Number(error?.retryAfterMs);
+    return error?.code === 'SPOTIFY_QUOTA_EXCEEDED'
+        || (Number.isFinite(retryAfterMs) && retryAfterMs >= 60 * 60 * 1000);
 }
