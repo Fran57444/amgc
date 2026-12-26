@@ -55,7 +55,8 @@ import {
     formatPlaybackRelativeTime,
     getPlaybackElapsedSeconds,
     getPlaybackLastHeardAt,
-    getPlaybackLastHeardLabel
+    getPlaybackLastHeardLabel,
+    markPlaybackReceived
 } from './playbackActivity.js';
 import { startRenderWakeupMonitor } from './renderWakeup.js';
 
@@ -1278,6 +1279,7 @@ export function initMusicPlayer() {
     let selectedProfileUser = null;
     let profileActivityTimer = null;
     let listeningTogetherUserId = null;
+    let listeningTogetherStartPending = false;
     let sharedQueueSessionId = null;
     let sharedQueueRole = null;
     let sharedQueueSavedLocalQueue = null;
@@ -1314,6 +1316,7 @@ export function initMusicPlayer() {
     let remoteAccountQueueAddTimer = null;
     let accountQueueDeviceId = null;
     let accountQueueSnapshotCached = false;
+    let accountQueueRestorePending = false;
     let accountQueuePendingIds = null;
     let accountQueueRetryTimer = null;
     let accountQueueRetryDelay = 15000;
@@ -2903,14 +2906,27 @@ export function initMusicPlayer() {
                 ? profileActivity.querySelector('.profile-activity-song:not(.disabled)')
                 : null;
             if (joinSongButton) {
-                joinSongButton.addEventListener('click', () => {
+                joinSongButton.addEventListener('click', async () => {
                     if (!socket.connected) {
                         showToast('Espera a que se restablezca la conexión en tiempo real para escuchar junto a tu amigo.', true);
                         return;
                     }
+                    if (listeningTogetherStartPending) return;
                     const trackIndex = Number(joinSongButton.dataset.trackIndex);
                     if (!Number.isInteger(trackIndex) || !playlist[trackIndex]) return;
                     const targetUserId = isFriendProfile ? String(user._id) : null;
+                    if (isFriendProfile) {
+                        listeningTogetherStartPending = true;
+                        try {
+                            const songId = String(playlist[trackIndex]._id || playlist[trackIndex].id || '');
+                            if (!await preparePlaybackForListeningTogether(
+                                songId,
+                                user.lastPlayed?.isPlaying !== false
+                            )) return;
+                        } finally {
+                            listeningTogetherStartPending = false;
+                        }
+                    }
                     if (
                         sharedQueueRole === 'host'
                         || (sharedQueueRole === 'follower'
@@ -3278,6 +3294,67 @@ export function initMusicPlayer() {
         }
     }
 
+    async function preparePlaybackForListeningTogether(songId, resumeAfterTransfer) {
+        if (playbackTransferPending) {
+            showToast('Ya hay una transferencia de reproducción en curso.', true);
+            return false;
+        }
+        const snapshot = await requestPlaybackDeviceSnapshot();
+        if (!snapshot?.success) {
+            showToast('No se pudo confirmar qué dispositivo tiene el control de reproducción.', true);
+            return false;
+        }
+        const playback = snapshot.playback;
+        if (playback?.transferPending === true) {
+            showToast('Ya hay una transferencia de reproducción en curso.', true);
+            return false;
+        }
+        if (!playback?.deviceId || playback.deviceId === playbackDeviceId) return true;
+        if (getPendingPlaybackTakeover()) {
+            showToast('Termina la transferencia de reproducción pendiente antes de escuchar junto a tu amigo.', true);
+            return false;
+        }
+        const intent = savePendingPlaybackTakeover(songId, resumeAfterTransfer);
+        if (!intent) {
+            showToast('No se pudo preparar la canción para la transferencia.', true);
+            return false;
+        }
+        playbackTransferPending = true;
+        const endLoading = beginPlaybackRequestLoading();
+        renderPlaybackDevicePicker();
+        let transferConfirmed = false;
+        try {
+            const response = await requestPlaybackSocket('playbackTransferRequest', {
+                targetDeviceId: playbackDeviceId,
+                requestedSongId: intent.songId,
+                requestId: intent.requestId,
+                authoritative: true,
+                resumeAfterTransfer: intent.resumeAfterTransfer
+            }, PLAYBACK_TRANSFER_CLIENT_TIMEOUT_MS);
+            if (!response.success || (response.requestId && response.requestId !== intent.requestId)) {
+                throw new Error(response.error || 'No se pudo transferir la reproducción a este dispositivo.');
+            }
+            transferConfirmed = true;
+            return true;
+        } catch (error) {
+            showToast(error.message || 'No se pudo transferir la reproducción a este dispositivo.', true);
+            return false;
+        } finally {
+            clearPendingPlaybackTakeover(intent.requestId);
+            endLoading();
+            playbackTransferPending = false;
+            renderPlaybackDevicePicker();
+            const deferredPlaybackUpdate = deferredPlaybackOwnerUpdate;
+            deferredPlaybackOwnerUpdate = null;
+            if (deferredPlaybackUpdate) handleOwnPlaybackUpdate(deferredPlaybackUpdate);
+            if (!transferConfirmed && socket.connected) {
+                window.setTimeout(() => {
+                    if (socket.connected) void requestPlaybackDeviceSnapshot();
+                }, 0);
+            }
+        }
+    }
+
     async function removePlaybackDevice(device) {
         const deviceIds = Array.isArray(device?.duplicateDeviceIds)
             ? device.duplicateDeviceIds
@@ -3465,16 +3542,30 @@ export function initMusicPlayer() {
                 ? buildShuffleQueuePreserving(previousShuffleTrackIds)
                 : [];
             if (accountQueuePendingIds) clearPendingAccountQueueIds();
+            const transferredFollowedUserId = String(playback.followingUserId || '');
+            if (String(listeningTogetherUserId || '') !== transferredFollowedUserId) {
+                leaveListenTogetherQueue();
+                listeningTogetherUserId = null;
+            }
             if (
                 accountQueueSnapshotCached
                 && !sharedQueueSessionId
-                && !listeningTogetherUserId
                 && !reconcileLocalQueueWithAccountSnapshot()
             ) {
                 console.warn('No se pudo aplicar la cola de la cuenta en el dispositivo transferido.');
             }
+            accountQueueRestorePending = !accountQueueSnapshotCached;
+            listeningTogetherUserId = transferredFollowedUserId || null;
+            if (listeningTogetherUserId) {
+                currentTrackSource = 'together';
+                listeningTogetherAwaitingFreshPlayback = false;
+                listeningTogetherNeedsUserGesture = false;
+                joinListenTogetherQueue(listeningTogetherUserId, true);
+                updateListeningTogetherStatus();
+            }
             renderQueue();
             isActivatingPlaybackTransfer = false;
+            if (accountQueueRestorePending) requestAccountQueueSnapshot();
             if (pendingIntent) clearPendingPlaybackTakeover(pendingIntent.requestId);
             if (isStaleDeferredPlaybackOwnerUpdate(deferredPlaybackOwnerUpdate, transferId, playbackDeviceId)) {
                 deferredPlaybackOwnerUpdate = null;
@@ -3503,14 +3594,7 @@ export function initMusicPlayer() {
     }
 
     function getSharedPlaybackTime(playback) {
-        const duration = Math.max(0, Number(playback?.duration) || 0);
-        const baseTime = Math.max(0, Number(playback?.currentTime) || 0);
-        const updatedAt = Date.parse(playback?.updatedAt || '');
-        const elapsed = playback?.isPlaying !== false && Number.isFinite(updatedAt)
-            ? Math.max(0, (Date.now() - updatedAt) / 1000)
-            : 0;
-        const currentTime = baseTime + elapsed;
-        return duration > 0 ? Math.min(duration, currentTime) : currentTime;
+        return getPlaybackElapsedSeconds(playback, true);
     }
 
     function isRemotePlaybackLocked() {
@@ -3578,11 +3662,11 @@ export function initMusicPlayer() {
         return getPendingPlaybackTakeover()?.songId || '';
     }
 
-    function savePendingPlaybackTakeover(songId) {
+    function savePendingPlaybackTakeover(songId, resumeAfterTransfer = true) {
         const intent = normalizePendingPlaybackTakeover({
             requestId: createPlaybackTakeoverRequestId(),
             songId,
-            resumeAfterTransfer: true,
+            resumeAfterTransfer,
             createdAt: Date.now()
         });
         if (!intent) return null;
@@ -3928,6 +4012,7 @@ export function initMusicPlayer() {
             && playback.transferId === activePlaybackTransferId
             && activePlaybackTransferUserId === ownUserId
         ) return;
+        markPlaybackReceived(playback);
         if (playbackTransferPending && !isActivatingPlaybackTransfer) {
             deferredPlaybackOwnerUpdate = { userId, playback };
         }
@@ -4138,6 +4223,7 @@ export function initMusicPlayer() {
                 .slice(0, 5000),
             queueKind: currentTrackSource === 'custom' ? 'upcoming' : 'source',
             queueAnchorSongId: generalQueueAnchorTrackId || getTrackStorageId(track),
+            followingUserId: listeningTogetherUserId || '',
             deviceId: playbackDeviceId,
             deviceType: playbackDeviceType,
             transferId: activePlaybackTransferUserId === String(getStoredUser()?._id || '')
@@ -4353,6 +4439,7 @@ export function initMusicPlayer() {
         const normalizedId = String(userId || '');
         if (!normalizedId) return;
         const previous = friendRealtimeUpdates.get(normalizedId);
+        if (update.lastPlayed) markPlaybackReceived(update.lastPlayed);
         friendRealtimeUpdates.set(normalizedId, {
             receivedAt: performance.now(),
             updatedAt: update.updatedAt || update.lastPlayed?.updatedAt || previous?.updatedAt || null,
@@ -5521,21 +5608,33 @@ export function initMusicPlayer() {
                 accountQueueIds,
                 accountQueueSnapshotCached
             );
-            const shouldReconcileLocalQueue = playbackOwnerConfirmed
-                && !getRemotePlaybackSession()
-                && !listeningTogetherUserId
-                && !accountQueuePendingIds;
+            const shouldReconcileLocalQueue = !getRemotePlaybackSession()
+                && !accountQueuePendingIds
+                && (
+                    accountQueueRestorePending
+                    || (
+                        playbackOwnerConfirmed
+                        && !listeningTogetherUserId
+                        && !sharedQueueSessionId
+                    )
+                );
             const shouldReconcileVisibleQueue = shouldReconcileLocalQueue
-                && !hasUnpublishedLocalQueueChanges;
+                && (accountQueueRestorePending || !hasUnpublishedLocalQueueChanges);
             accountQueueRevision = revision;
             accountQueueIds = songIds.map(String);
             if (Array.isArray(sourceSongIds)) accountQueueSourceIds = sourceSongIds.map(String);
             if (typeof queueName === 'string' && queueName.trim()) accountQueueName = queueName.trim();
             if (shouldReconcileVisibleQueue) {
                 reconcileLocalQueueWithAccountSnapshot();
+                if (accountQueueRestorePending && sharedQueueSavedLocalQueue !== null) {
+                    sharedQueueSavedLocalQueue = [...customQueue];
+                }
             }
             accountQueueSnapshotSignature = getAccountQueueSnapshotSignature();
             accountQueueSnapshotCached = true;
+            if (accountQueueRestorePending && shouldReconcileVisibleQueue) {
+                accountQueueRestorePending = false;
+            }
             accountQueueDeviceId = remotePlayback?.deviceId || null;
             persistAccountQueueSnapshot();
             if (
@@ -5595,7 +5694,11 @@ export function initMusicPlayer() {
             renderQueue();
         });
         socket.off('accountQueuePublishRequest').on('accountQueuePublishRequest', () => {
-            if (!getRemotePlaybackSession() && !listeningTogetherUserId) publishAccountQueueSnapshot();
+            if (
+                !accountQueueRestorePending
+                && !getRemotePlaybackSession()
+                && !listeningTogetherUserId
+            ) publishAccountQueueSnapshot();
         });
         socket.off('accountQueueAddCommand').on('accountQueueAddCommand', async ({ songId } = {}, acknowledge = () => {}) => {
             if (getRemotePlaybackSession() || listeningTogetherUserId) {
@@ -5929,6 +6032,8 @@ export function initMusicPlayer() {
         accountQueueName = 'GENERAL';
         accountQueueRevision = 0;
         accountQueueSnapshotSignature = null;
+        accountQueueSnapshotCached = false;
+        accountQueueRestorePending = false;
         accountQueueDeviceId = null;
         if (sharedPlaybackClockTimer) clearInterval(sharedPlaybackClockTimer);
         sharedPlaybackClockTimer = null;
@@ -7906,15 +8011,24 @@ export function initMusicPlayer() {
     };
     const updateImageLoadIndicator = image => {
         const indicator = imageLoadIndicators.get(image);
-        if (!indicator || !indicator.isConnected) return;
+        if (!indicator) return;
         if (!isImageVisible(image)) {
             indicator.style.display = 'none';
             return;
         }
         const bounds = image.getBoundingClientRect();
+        const container = image.offsetParent || document.body;
+        if (indicator.parentElement !== container) container.appendChild(indicator);
+        const containerBounds = container.getBoundingClientRect();
+        const isDocumentContainer = container === document.body
+            || container === document.documentElement;
         indicator.style.display = 'grid';
-        indicator.style.left = `${bounds.left}px`;
-        indicator.style.top = `${bounds.top}px`;
+        indicator.style.left = `${isDocumentContainer
+            ? bounds.left + window.scrollX
+            : bounds.left - containerBounds.left + container.scrollLeft - container.clientLeft}px`;
+        indicator.style.top = `${isDocumentContainer
+            ? bounds.top + window.scrollY
+            : bounds.top - containerBounds.top + container.scrollTop - container.clientTop}px`;
         indicator.style.width = `${bounds.width}px`;
         indicator.style.height = `${bounds.height}px`;
         indicator.style.borderRadius = getComputedStyle(image).borderRadius;
@@ -7934,7 +8048,6 @@ export function initMusicPlayer() {
         const indicator = document.createElement('span');
         indicator.className = 'image-load-indicator';
         indicator.setAttribute('aria-hidden', 'true');
-        document.body.appendChild(indicator);
         imageLoadIndicators.set(image, indicator);
         loadingImages.add(image);
         imageIndicatorLayoutObserver?.observe(image);
@@ -10385,6 +10498,10 @@ export function initMusicPlayer() {
             flushPendingAccountQueue();
             return;
         }
+        if (accountQueueRestorePending) {
+            if (!accountQueueSnapshotCached) requestAccountQueueSnapshot();
+            return;
+        }
         if (getCurrentTrack() && !listeningTogetherUserId) publishAccountQueueSnapshot();
     }
 
@@ -11063,6 +11180,7 @@ export function initMusicPlayer() {
 
     function renderSpotifyLikedTracks() {
         if (!spotifyLikesList) return;
+        const scrollTop = spotifyLikesList.scrollTop;
         const searchTerm = spotifyLikesSearch?.value.trim().toLocaleLowerCase() || '';
         const filteredTracks = spotifyLikedTracks.filter(track => (
             !searchTerm || `${track.name} ${track.artist}`.toLocaleLowerCase().includes(searchTerm)
@@ -11137,6 +11255,10 @@ export function initMusicPlayer() {
             fragment.appendChild(item);
         }
         spotifyLikesList.replaceChildren(fragment);
+        spotifyLikesList.scrollTop = Math.min(
+            scrollTop,
+            Math.max(0, spotifyLikesList.scrollHeight - spotifyLikesList.clientHeight)
+        );
         if (spotifyImportButton) spotifyImportButton.hidden = !spotifySelectedTrackIds.size;
     }
 

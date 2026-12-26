@@ -1,3 +1,11 @@
+const playbackReceiptTimes = new WeakMap();
+
+export function markPlaybackReceived(playback, receivedAt = globalThis.performance?.now?.()) {
+  if (playback && typeof playback === 'object' && Number.isFinite(receivedAt)) {
+    playbackReceiptTimes.set(playback, receivedAt);
+  }
+}
+
 export function getPlaybackLastHeardAt(playback, fallbackPlayback = null) {
   const lastHeardCandidates = [
     playback?.lastHeardAt,
@@ -37,15 +45,26 @@ export function getPlaybackLastHeardLabel(playback, isListening, fallbackPlaybac
   return formatPlaybackRelativeTime(getPlaybackLastHeardAt(playback, fallbackPlayback), now);
 }
 
-export function getPlaybackElapsedSeconds(playback, isOnline, now = Date.now()) {
+export function getPlaybackElapsedSeconds(
+  playback,
+  isOnline,
+  now = Date.now(),
+  monotonicNow = globalThis.performance?.now?.()
+) {
   const currentTime = Math.max(0, Number(playback?.currentTime) || 0);
   const duration = Math.max(0, Number(playback?.duration) || 0);
   const updatedAt = Date.parse(playback?.updatedAt || '');
-  const elapsedSinceUpdate = isOnline
-    && playback?.isPlaying !== false
-    && Number.isFinite(updatedAt)
-    ? Math.max(0, (now - updatedAt) / 1000)
-    : 0;
+  const receivedAt = playback && typeof playback === 'object'
+    ? playbackReceiptTimes.get(playback)
+    : undefined;
+  let elapsedSinceUpdate = 0;
+  if (isOnline && playback?.isPlaying !== false) {
+    if (Number.isFinite(receivedAt) && Number.isFinite(monotonicNow)) {
+      elapsedSinceUpdate = Math.max(0, (monotonicNow - receivedAt) / 1000);
+    } else if (Number.isFinite(updatedAt)) {
+      elapsedSinceUpdate = Math.max(0, (now - updatedAt) / 1000);
+    }
+  }
   const elapsed = currentTime + elapsedSinceUpdate;
   return duration > 0 ? Math.min(duration, elapsed) : elapsed;
 }

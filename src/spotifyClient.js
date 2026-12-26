@@ -1,10 +1,24 @@
 const SPOTIFY_PAGE_SIZE = 50;
 const TRACK_BATCH_SIZE = 1000;
-const PAGE_BATCH_SIZE = 5;
+const RATE_LIMIT_RETRIES = 3;
+const REQUEST_INTERVAL_MS = 250;
 const TRACK_FIELDS = 'items(track(id,name,duration_ms,is_local,artists(name),album(images(url)))),next,total';
 
 function wait(milliseconds) {
     return new Promise(resolve => setTimeout(resolve, milliseconds));
+}
+
+function getRetryDelay(response, retryCount) {
+    const retryAfter = response.headers.get('retry-after');
+    const retryAfterSeconds = Number(retryAfter);
+    if (retryAfter !== null && Number.isFinite(retryAfterSeconds)) {
+        return Math.max(1000, retryAfterSeconds * 1000);
+    }
+    const retryAt = Date.parse(retryAfter || '');
+    if (Number.isFinite(retryAt)) {
+        return Math.max(1000, retryAt - Date.now());
+    }
+    return 1000 * (2 ** retryCount);
 }
 
 async function requestSpotifyPage(offset, getAccessToken, refreshAccessToken) {
@@ -43,18 +57,18 @@ async function requestSpotifyPage(offset, getAccessToken, refreshAccessToken) {
             refreshed = true;
             continue;
         }
-        if (response.status === 429 && rateLimitRetries < 2) {
+        if (response.status === 429 && rateLimitRetries < RATE_LIMIT_RETRIES) {
             await response.body?.cancel();
-            const retryAfter = Number(response.headers.get('retry-after'));
-            const retryDelay = Number.isFinite(retryAfter)
-                ? Math.min(30_000, Math.max(1000, retryAfter * 1000))
-                : 1000 * (rateLimitRetries + 1);
+            const retryDelay = getRetryDelay(response, rateLimitRetries);
             rateLimitRetries += 1;
             await wait(retryDelay);
             continue;
         }
         if (!response.ok) {
             const result = await response.json().catch(() => null);
+            if (response.status === 429) {
+                throw new Error('Spotify sigue limitando las solicitudes. Espera un momento y vuelve a intentarlo.');
+            }
             throw new Error(result?.error?.message || `Spotify respondió ${response.status}.`);
         }
 
@@ -91,25 +105,17 @@ export async function fetchSpotifyLikedTracksPage(offset, getAccessToken) {
     let hasMore = true;
 
     for (
-        let batchOffset = offset;
-        batchOffset < offset + TRACK_BATCH_SIZE && hasMore;
-        batchOffset += SPOTIFY_PAGE_SIZE * PAGE_BATCH_SIZE
+        let pageOffset = offset;
+        pageOffset < offset + TRACK_BATCH_SIZE && hasMore;
+        pageOffset += SPOTIFY_PAGE_SIZE
     ) {
-        const offsets = Array.from(
-            { length: PAGE_BATCH_SIZE },
-            (_value, index) => batchOffset + index * SPOTIFY_PAGE_SIZE
-        );
-        const pages = await Promise.all(offsets.map(pageOffset =>
-            requestSpotifyPage(pageOffset, getAccessToken, refreshAccessToken)
-        ));
-        for (const page of pages) {
-            tracks.push(...page.tracks);
-            total = page.total;
-            nextOffset = page.nextOffset;
-            if (!page.hasMore) {
-                hasMore = false;
-                break;
-            }
+        if (pageOffset > offset) await wait(REQUEST_INTERVAL_MS);
+        const page = await requestSpotifyPage(pageOffset, getAccessToken, refreshAccessToken);
+        tracks.push(...page.tracks);
+        total = page.total;
+        nextOffset = page.nextOffset;
+        if (!page.hasMore) {
+            hasMore = false;
         }
     }
 

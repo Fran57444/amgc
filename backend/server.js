@@ -187,6 +187,7 @@ const userSchema = new mongoose.Schema({
     repeatOne: Boolean,
     resumeAfterTransfer: Boolean,
     resumeSourceOnTransferFailure: Boolean,
+    followingUserId: String,
     transferId: String,
     transferRequestId: String,
     transferTargetDeviceId: String,
@@ -418,7 +419,7 @@ async function getSpotifyAccessToken(user, forceRefresh = false) {
 
 const SPOTIFY_TRACKS_PER_PAGE = 1000;
 const SPOTIFY_API_PAGE_SIZE = 50;
-const SPOTIFY_API_PAGES_PER_BATCH = 5;
+const SPOTIFY_RATE_LIMIT_RETRIES = 3;
 const SPOTIFY_PLAYLIST_TRACKS_MAX = 5000;
 const SPOTIFY_PLAYLIST_SCOPES = ['playlist-read-private', 'playlist-read-collaborative'];
 const SPOTIFY_REQUIRED_SCOPES = [
@@ -527,15 +528,25 @@ async function requestSpotifyApi(user, path, params = {}) {
         refreshed = true;
         continue;
       }
-      if (error.response?.status !== 429 || rateLimitRetries >= 2) throw error;
-      const retryAfterSeconds = Number(error.response.headers?.['retry-after']);
-      const waitMs = Number.isFinite(retryAfterSeconds)
-        ? Math.min(30_000, Math.max(1000, retryAfterSeconds * 1000))
-        : 1000 * (rateLimitRetries + 1);
+      if (error.response?.status !== 429 || rateLimitRetries >= SPOTIFY_RATE_LIMIT_RETRIES) throw error;
+      const waitMs = getSpotifyRetryDelay(error.response.headers?.['retry-after'], rateLimitRetries);
       rateLimitRetries += 1;
       await new Promise(resolve => setTimeout(resolve, waitMs));
     }
   }
+}
+
+function getSpotifyRetryDelay(retryAfter, retryCount) {
+  const retryAfterValue = String(retryAfter ?? '').trim();
+  const retryAfterSeconds = Number(retryAfterValue);
+  if (retryAfterValue && Number.isFinite(retryAfterSeconds)) {
+    return Math.max(1000, retryAfterSeconds * 1000);
+  }
+  const retryAt = Date.parse(retryAfterValue);
+  if (Number.isFinite(retryAt)) {
+    return Math.max(1000, retryAt - Date.now());
+  }
+  return 1000 * (2 ** retryCount);
 }
 
 async function getSpotifyUserProfiles(user, spotifyIds) {
@@ -686,63 +697,55 @@ async function fetchSpotifyPlaylistItems(user, playlistId, total) {
   }
   const items = [];
   const itemCount = Math.max(0, Math.min(total, SPOTIFY_PLAYLIST_TRACKS_MAX));
-  const batchSize = SPOTIFY_API_PAGE_SIZE * SPOTIFY_API_PAGES_PER_BATCH;
-  for (let batchOffset = 0; batchOffset < itemCount; batchOffset += batchSize) {
-    const offsets = Array.from(
-      { length: Math.min(SPOTIFY_API_PAGES_PER_BATCH, Math.ceil((itemCount - batchOffset) / SPOTIFY_API_PAGE_SIZE)) },
-      (_value, index) => batchOffset + index * SPOTIFY_API_PAGE_SIZE
-    );
-    const pages = await Promise.all(offsets.map(offset => requestSpotifyApi(
+  for (let offset = 0; offset < itemCount; offset += SPOTIFY_API_PAGE_SIZE) {
+    const page = await requestSpotifyApi(
       user,
       `playlists/${encodeURIComponent(playlistId)}/items`,
       { limit: SPOTIFY_API_PAGE_SIZE, offset, additional_types: 'track,episode' }
-    )));
-    pages.forEach((page, pageIndex) => {
-      const offset = offsets[pageIndex];
-      (Array.isArray(page.data.items) ? page.data.items : []).forEach((item, index) => {
-        const track = item?.item || item?.track || null;
-        const rawCover = track?.album?.images?.[0]?.url || track?.images?.[0]?.url || '';
-        let coverUrl = '';
-        if (rawCover) {
-          try {
-            const parsedCover = new URL(rawCover);
-            if (parsedCover.protocol === 'https:' && parsedCover.hostname === 'i.scdn.co') {
-              coverUrl = parsedCover.toString().slice(0, 2048);
-            }
-          } catch {
-            coverUrl = '';
+    );
+    (Array.isArray(page.data.items) ? page.data.items : []).forEach((item, index) => {
+      const track = item?.item || item?.track || null;
+      const rawCover = track?.album?.images?.[0]?.url || track?.images?.[0]?.url || '';
+      let coverUrl = '';
+      if (rawCover) {
+        try {
+          const parsedCover = new URL(rawCover);
+          if (parsedCover.protocol === 'https:' && parsedCover.hostname === 'i.scdn.co') {
+            coverUrl = parsedCover.toString().slice(0, 2048);
           }
+        } catch {
+          coverUrl = '';
         }
-        items.push({
-          spotifyTrackId: typeof track?.id === 'string' && /^[A-Za-z0-9]{10,40}$/.test(track.id)
-            ? track.id
-            : '',
-          uri: typeof track?.uri === 'string' ? track.uri.slice(0, 300) : '',
-          position: offset + index,
-          name: typeof track?.name === 'string' ? track.name.trim().slice(0, 200) : 'Contenido no disponible',
-          artist: (track?.artists || []).map(artist => artist?.name).filter(Boolean).join(', ').slice(0, 200)
-            || track?.show?.name?.slice(0, 200)
-            || 'Artista desconocido',
-          primaryArtist: (track?.artists || []).find(artist => artist?.name)?.name?.slice(0, 200) || '',
-          spotifyAddedById: typeof item?.added_by?.id === 'string'
-            ? item.added_by.id.slice(0, 100)
-            : '',
-          spotifyAddedByName: getSpotifyDisplayName(item?.added_by?.display_name, item?.added_by?.id),
-          spotifyAddedByPhoto: getSpotifyProfileImageUrl(item?.added_by?.images?.[0]?.url),
-          spotifyAddedByUrl: getSpotifyProfileUrl(
-            item?.added_by?.id,
-            item?.added_by?.external_urls?.spotify
-          ),
-          spotifyAddedAt: typeof item?.added_at === 'string' ? item.added_at : '',
-          album: typeof track?.album?.name === 'string' ? track.album.name.slice(0, 200) : '',
-          coverUrl,
-          externalUrl: typeof track?.external_urls?.spotify === 'string'
-            && /^https:\/\/open\.spotify\.com\/(?:track|episode)\//i.test(track.external_urls.spotify)
-            ? track.external_urls.spotify.slice(0, 2048)
-            : '',
-          duration: Math.max(0, Math.round((Number(track?.duration_ms) || 0) / 1000)),
-          local: item?.is_local === true || track?.is_local === true
-        });
+      }
+      items.push({
+        spotifyTrackId: typeof track?.id === 'string' && /^[A-Za-z0-9]{10,40}$/.test(track.id)
+          ? track.id
+          : '',
+        uri: typeof track?.uri === 'string' ? track.uri.slice(0, 300) : '',
+        position: offset + index,
+        name: typeof track?.name === 'string' ? track.name.trim().slice(0, 200) : 'Contenido no disponible',
+        artist: (track?.artists || []).map(artist => artist?.name).filter(Boolean).join(', ').slice(0, 200)
+          || track?.show?.name?.slice(0, 200)
+          || 'Artista desconocido',
+        primaryArtist: (track?.artists || []).find(artist => artist?.name)?.name?.slice(0, 200) || '',
+        spotifyAddedById: typeof item?.added_by?.id === 'string'
+          ? item.added_by.id.slice(0, 100)
+          : '',
+        spotifyAddedByName: getSpotifyDisplayName(item?.added_by?.display_name, item?.added_by?.id),
+        spotifyAddedByPhoto: getSpotifyProfileImageUrl(item?.added_by?.images?.[0]?.url),
+        spotifyAddedByUrl: getSpotifyProfileUrl(
+          item?.added_by?.id,
+          item?.added_by?.external_urls?.spotify
+        ),
+        spotifyAddedAt: typeof item?.added_at === 'string' ? item.added_at : '',
+        album: typeof track?.album?.name === 'string' ? track.album.name.slice(0, 200) : '',
+        coverUrl,
+        externalUrl: typeof track?.external_urls?.spotify === 'string'
+          && /^https:\/\/open\.spotify\.com\/(?:track|episode)\//i.test(track.external_urls.spotify)
+          ? track.external_urls.spotify.slice(0, 2048)
+          : '',
+        duration: Math.max(0, Math.round((Number(track?.duration_ms) || 0) / 1000)),
+        local: item?.is_local === true || track?.is_local === true
       });
     });
   }
@@ -752,7 +755,7 @@ async function fetchSpotifyPlaylistItems(user, playlistId, total) {
 
 async function fetchSpotifyLikedTracks(accessToken, offset, limit = SPOTIFY_API_PAGE_SIZE) {
   let response;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt <= SPOTIFY_RATE_LIMIT_RETRIES; attempt += 1) {
     try {
       response = await axios.get('https://api.spotify.com/v1/me/tracks', {
         headers: { Authorization: `Bearer ${accessToken}` },
@@ -761,11 +764,8 @@ async function fetchSpotifyLikedTracks(accessToken, offset, limit = SPOTIFY_API_
       });
       break;
     } catch (error) {
-      if (error.response?.status !== 429 || attempt === 2) throw error;
-      const retryAfterSeconds = Number(error.response.headers?.['retry-after']);
-      const waitMs = Number.isFinite(retryAfterSeconds)
-        ? Math.min(30_000, Math.max(0, retryAfterSeconds * 1000))
-        : 1000 * (attempt + 1);
+      if (error.response?.status !== 429 || attempt === SPOTIFY_RATE_LIMIT_RETRIES) throw error;
+      const waitMs = getSpotifyRetryDelay(error.response.headers?.['retry-after'], attempt);
       await new Promise(resolve => setTimeout(resolve, waitMs));
     }
   }
@@ -796,25 +796,16 @@ async function getSpotifyLikedTracksPage(userId, accessToken, offset = 0, refres
   let nextOffset = offset;
   let hasMore = true;
   for (
-    let batchOffset = offset;
-    batchOffset < offset + SPOTIFY_TRACKS_PER_PAGE && hasMore;
-    batchOffset += SPOTIFY_API_PAGE_SIZE * SPOTIFY_API_PAGES_PER_BATCH
+    let pageOffset = offset;
+    pageOffset < offset + SPOTIFY_TRACKS_PER_PAGE && hasMore;
+    pageOffset += SPOTIFY_API_PAGE_SIZE
   ) {
-    const offsets = Array.from(
-      { length: SPOTIFY_API_PAGES_PER_BATCH },
-      (_value, index) => batchOffset + index * SPOTIFY_API_PAGE_SIZE
-    );
-    const pages = await Promise.all(
-      offsets.map(pageOffset => fetchSpotifyLikedTracks(accessToken, pageOffset))
-    );
-    for (const page of pages) {
-      tracks.push(...page.tracks);
-      total = page.total;
-      nextOffset = page.nextOffset;
-      if (!page.hasMore) {
-        hasMore = false;
-        break;
-      }
+    const page = await fetchSpotifyLikedTracks(accessToken, pageOffset);
+    tracks.push(...page.tracks);
+    total = page.total;
+    nextOffset = page.nextOffset;
+    if (!page.hasMore) {
+      hasMore = false;
     }
   }
   const page = { tracks, total, hasMore, nextOffset };
@@ -1870,7 +1861,10 @@ async function downloadYoutubeAudio(ytLink, onProgress = () => {}) {
     }
     try {
       const info = await ytdl.getInfo(ytLink);
-      const audioStream = ytdl(ytLink, { quality: 'highestaudio', filter: 'audioonly' });
+      const audioStream = ytdl.downloadFromInfo(info, {
+        quality: 'highestaudio',
+        filter: 'audioonly'
+      });
       audioStream.on('progress', (_chunkLength, downloadedBytes, totalBytes) => {
         if (totalBytes > 0) {
           onProgress({
@@ -2493,7 +2487,7 @@ app.post('/api/users/status', async (req, res) => {
     let transferTargetSocketId = null;
     let transferAllowsIncoming = false;
     if (lastPlayed) {
-      previousUser = await User.findById(userId).select('lastPlayed lastPlayedHistory');
+      previousUser = await User.findById(userId).select('friends lastPlayed lastPlayedHistory');
       const userKey = String(userId);
       const currentPlayback = playbackStateByUser.get(userKey) || previousUser?.lastPlayed;
       const incomingDeviceId = typeof lastPlayed.deviceId === 'string' ? lastPlayed.deviceId : '';
@@ -2540,6 +2534,10 @@ app.post('/api/users/status', async (req, res) => {
             ? normalizePlaybackDeviceName(previousUser.lastPlayed.deviceName)
             : '')
           || inferPlaybackDeviceName('', deviceType);
+        const followingUserId = normalizeUserId(lastPlayed.followingUserId);
+        const isFollowingFriend = followingUserId
+          && followingUserId !== userKey
+          && previousUser?.friends?.some(friendId => String(friendId) === followingUserId);
         const sameSong = String(previousUser?.lastPlayed?.songId || '') === String(lastPlayed.songId || '');
         const stoppedPlayback = lastPlayed.isPlaying === false;
         const lastHeardAt = stoppedPlayback
@@ -2583,6 +2581,7 @@ app.post('/api/users/status', async (req, res) => {
             : '',
           shuffle: lastPlayed.shuffle === true,
           repeatOne: lastPlayed.repeatOne === true,
+          followingUserId: isFollowingFriend ? followingUserId : '',
           cover: normalizeSharedPlaybackCover(lastPlayed.cover)
             || (sameSong ? normalizeSharedPlaybackCover(previousUser?.lastPlayed?.cover) : ''),
           deviceName,
@@ -2619,14 +2618,18 @@ app.post('/api/users/status', async (req, res) => {
             }
           };
         }
-        if (lastPlayed.countListeningDelta !== false) {
-          updateData.$inc = {
-            'stats.listeningSeconds': lastPlayed.isPlaying
-              ? Math.max(0, Number(lastPlayed.currentTime || 0) - Number(previousUser?.lastPlayed?.currentTime || 0))
-              : 0
-          };
-          if (isNewSong) updateData.$inc['stats.songsPlayed'] = 1;
-        }
+        const currentTime = Number(lastPlayed.currentTime);
+        const previousTime = Number(previousUser?.lastPlayed?.currentTime);
+        const listeningDelta = lastPlayed.countListeningDelta !== false
+          && (lastPlayed.isPlaying === true || previousUser?.lastPlayed?.isPlaying === true)
+          ? Math.max(
+            0,
+            (Number.isFinite(currentTime) ? currentTime : 0)
+              - (sameSong && !shouldRecordHistory && Number.isFinite(previousTime) ? previousTime : 0)
+          )
+          : 0;
+        updateData.$inc = { 'stats.listeningSeconds': listeningDelta };
+        if (isNewSong || shouldRecordHistory) updateData.$inc['stats.songsPlayed'] = 1;
         updateData['stats.lastPlayedAt'] = new Date();
       }
     }
@@ -7666,8 +7669,24 @@ if (isMainModule) {
           });
           return;
         }
+        const friendIds = Array.isArray(socket.data.friendIds)
+          ? socket.data.friendIds
+          : await refreshFriendIds();
+        const activeQueueSessionId = listenTogetherQueueSessionByUser.get(normalizedId);
+        const activeQueueSession = activeQueueSessionId
+          ? listenTogetherQueueSessions.get(activeQueueSessionId)
+          : null;
+        const requestedFollowingUserId = normalizeUserId(playback.followingUserId);
+        const sessionFollowingUserId = activeQueueSession?.followerId === normalizedId
+          ? activeQueueSession.hostId
+          : '';
+        const followingUserId = sessionFollowingUserId
+          || (requestedFollowingUserId && friendIds.includes(requestedFollowingUserId)
+            ? requestedFollowingUserId
+            : '');
         let sharedPlayback = {
           ...playback,
+          followingUserId,
           deviceId: sourceDeviceId,
           deviceType: socket.data.playbackDeviceType,
           deviceName: normalizePlaybackDeviceName(socket.data.playbackDeviceName),
@@ -7755,9 +7774,6 @@ if (isMainModule) {
             { $set: { lastPlayed: sharedPlayback } }
           ).catch(error => console.error('No se pudo guardar el cambio de dispositivo o canción.', error));
         }
-        const friendIds = Array.isArray(socket.data.friendIds)
-          ? socket.data.friendIds
-          : await refreshFriendIds();
         const normalizedExcludeId = normalizeUserId(excludeUserId);
         for (const friendId of friendIds) {
           if (normalizedExcludeId && friendId === normalizedExcludeId) continue;
