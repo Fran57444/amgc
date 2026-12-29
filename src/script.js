@@ -46,6 +46,7 @@ import {
     isStaleDeferredPlaybackOwnerUpdate,
     normalizePendingPlaybackTakeover,
     resolvePlaybackTransferQueue,
+    shouldApplyRemotePlaybackUpdate,
     shouldRestartCurrentOnPrevious,
     shouldRetryPendingPlaybackTakeover
 } from './playbackState.js';
@@ -72,7 +73,7 @@ export function initMusicPlayer() {
     const realtimeEnabled = import.meta.env.VITE_REALTIME_ENABLED !== 'false';
     const renderWakeupMonitor = startRenderWakeupMonitor(
         API_URL,
-        { enabled: window.amgcDesktop?.isDesktopApp === true }
+        { requireHealthyStatus: true }
     );
     const desktopYoutubeDownloader = window.amgcDesktop?.downloadYoutubeAudio;
     const desktopYoutubeSongUploader = window.amgcDesktop?.uploadYoutubeSong;
@@ -416,14 +417,15 @@ export function initMusicPlayer() {
     socket.off('disconnect').on('disconnect', () => {
         playbackOwnerConfirmed = false;
         renderSharedPlaybackStatus();
-        const wasFollowingPlayback = Boolean(listeningTogetherUserId);
+        const followedUserId = listeningTogetherUserId
+            ? String(listeningTogetherUserId)
+            : '';
         leaveListenTogetherQueue();
-        if (wasFollowingPlayback) {
-            endFollowingPlayback({
-                message: 'La Jam terminó al perderse la conexión. La reproducción continúa en este dispositivo.',
-                leaveQueue: false,
-                publish: false
-            });
+        if (followedUserId) {
+            listeningTogetherUserId = followedUserId;
+            listeningTogetherAwaitingFreshPlayback = true;
+            listeningTogetherNeedsUserGesture = false;
+            updateListeningTogetherStatus();
         }
     });
     const refreshFriendsAfterForeground = () => {
@@ -1359,6 +1361,8 @@ export function initMusicPlayer() {
     let playbackActivityUserId = null;
     let isRestoringInitialPlayback = false;
     let suppressStartupPlaybackUpdates = false;
+    let localPlaybackActionAt = 0;
+    let localPlaybackActionTrackId = '';
     let currentTrackSource = 'regular';
     let audioSourceLoadToken = 0;
     let handledEndedAudioLoadToken = -1;
@@ -1406,6 +1410,33 @@ export function initMusicPlayer() {
             return playlist.find(track => String(track._id) === String(currentTrackId)) || null;
         }
         return playlist[currentTrackIndex] || null;
+    }
+
+    function markLocalPlaybackAction(track = getCurrentTrack()) {
+        localPlaybackActionAt = Date.now();
+        localPlaybackActionTrackId = getTrackStorageId(track);
+    }
+
+    function hasLocalPlaybackPriority(playback, pendingTakeover = false) {
+        const localTrackId = localPlaybackActionTrackId
+            || getTrackStorageId(getCurrentTrack());
+        const remoteTrackId = String(playback?.songId || '');
+        const localPlaybackActive = Boolean(
+            localTrackId
+            && (
+                !remoteTrackId
+                || localTrackId !== remoteTrackId
+                || !audio.paused
+                || localPlaybackActionAt > 0
+            )
+        );
+        return shouldApplyRemotePlaybackUpdate({
+            playback,
+            localActionAt: localPlaybackActionAt,
+            localPlaybackActive,
+            explicitTransfer: Boolean(playback?.transferId),
+            pendingTakeover
+        });
     }
 
     function getLyricsTrack() {
@@ -4080,6 +4111,10 @@ export function initMusicPlayer() {
             }
             return;
         }
+        if (!hasLocalPlaybackPriority(playback, Boolean(pendingPlaybackSongId))) {
+            console.debug('Se ignoró actividad remota antigua por tener prioridad la reproducción local.');
+            return;
+        }
         const previousPlayback = sharedDevicePlayback;
         const previousSongId = previousPlayback?.songId;
         const previousColor = sharedDevicePlayback?.color;
@@ -5039,7 +5074,20 @@ export function initMusicPlayer() {
     function startRealtime() {
         stopRealtime();
         const user = getStoredUser();
-        if (user?._id) connectRealtime();
+        if (user?._id) {
+            try {
+                const cachedPlayback = JSON.parse(
+                    localStorage.getItem(`amgc-last-playback-${user._id}`) || 'null'
+                );
+                if (cachedPlayback?.songId) {
+                    markLocalPlaybackAction();
+                    localPlaybackActionTrackId = String(cachedPlayback.songId);
+                }
+            } catch {
+                // A missing or invalid cached playback must not block realtime startup.
+            }
+            connectRealtime();
+        }
         const handleFriendPlayback = ({ userId, playback } = {}) => {
             if (!userId || !playback) return;
             if (String(userId) === String(listeningTogetherUserId || '')) {
@@ -5276,6 +5324,44 @@ export function initMusicPlayer() {
                 return;
             }
             renderQueue({ syncShared: false });
+        });
+        socket.off('listenTogetherQueueSessionRestore').on('listenTogetherQueueSessionRestore', ({
+            sessionId,
+            role,
+            peerId,
+            jamActive = false,
+            songIds = [],
+            upcomingSongIds = [],
+            revision = 0,
+            queueName = 'GENERAL'
+        } = {}) => {
+            if (!sessionId || !['host', 'follower'].includes(role)) return;
+            sharedQueueSessionId = String(sessionId);
+            sharedQueueRole = role;
+            sharedQueueSnapshotRevision = Number(revision) || 0;
+            sharedQueueIds = Array.isArray(songIds) ? songIds.map(String) : [];
+            sharedQueueUpcomingIds = Array.isArray(upcomingSongIds) ? upcomingSongIds.map(String) : [];
+            sharedQueueHostQueueName = typeof queueName === 'string' && queueName.trim()
+                ? queueName.trim()
+                : 'GENERAL';
+            sharedQueueJamActive = Boolean(jamActive);
+            clearSharedQueueSnapshotRetry();
+            if (role === 'follower') {
+                listeningTogetherUserId = String(peerId || '');
+                listeningTogetherAwaitingFreshPlayback = true;
+                listeningTogetherNeedsUserGesture = false;
+                if (sharedQueueJamActive) {
+                    applyJamQueue(sharedQueueIds, { hostCommand: false });
+                    applyJamUpcomingQueue(sharedQueueUpcomingIds, { hostCommand: false });
+                }
+                socket.timeout(15000).emit('listenTogetherQueueSnapshotRequest', {
+                    sessionId: sharedQueueSessionId
+                }, () => {});
+            } else {
+                renderQueue({ syncShared: true });
+            }
+            renderJamControls();
+            renderQueue({ syncAccount: false, syncShared: false });
         });
         socket.off('listenTogetherQueueSnapshotRequest').on('listenTogetherQueueSnapshotRequest', ({
             sessionId
@@ -10391,6 +10477,7 @@ export function initMusicPlayer() {
     async function requestAccountQueuePlay(track, position) {
         const songId = String(track?._id || track?.id || '');
         if (!songId) return false;
+        markLocalPlaybackAction(track);
         if (getRemotePlaybackSession()) {
             return requestRemotePlaybackControl('playTrack', { songId });
         }
@@ -11000,11 +11087,17 @@ export function initMusicPlayer() {
                     ) {
                         rememberPlaybackHistory();
                     }
-                    unplayedIndices = [];
+                    if (isShuffle) {
+                        const selectedTrackId = getTrackStorageId(playlist[selectedTrackIndex]);
+                        unplayedIndices = unplayedIndices.filter(index => (
+                            getTrackStorageId(playlist[index]) !== selectedTrackId
+                        ));
+                    } else {
+                        unplayedIndices = [];
+                    }
                 }
                 void loadAndPlayTrack(selectedTrackIndex, queueSource || 'regular').then(started => {
                     if (started) {
-                        if (isShuffle) unplayedIndices = buildShuffleQueue();
                         renderQueue({ syncAccount: false, syncShared: false, scrollToTop: true });
                     }
                 }).catch(error => {
@@ -14188,7 +14281,6 @@ export function initMusicPlayer() {
                     ) {
                         rememberPlaybackHistory();
                     }
-                    if (isShuffle) unplayedIndices = buildShuffleQueue();
                     renderQueue();
                     if (selectedTrackIndex !== -1) loadAndPlayTrack(selectedTrackIndex, 'regular');
                 }
@@ -14397,6 +14489,7 @@ export function initMusicPlayer() {
             pauseForRemotePlayback();
             return;
         }
+        markLocalPlaybackAction();
         sharedDevicePlayback = null;
         syncLyricsPlaybackFrame();
         if (sharedPlaybackClockTimer) clearInterval(sharedPlaybackClockTimer);
@@ -14446,6 +14539,7 @@ export function initMusicPlayer() {
             updatePlaybackControlLock();
             return;
         }
+        markLocalPlaybackAction();
         syncLyricsPlaybackFrame();
         desktopSetTaskbarPlaybackState?.(false);
         if (!playbackNavigationSideEffectsPending) updateDiscordPresence();
@@ -14974,6 +15068,7 @@ export function initMusicPlayer() {
         forceLocal = false,
         { syncQueue = true, refreshQueue = true, deferTrackViews = false } = {}
     ) {
+        markLocalPlaybackAction(playlist[index]);
         if (syncQueue) pendingPlaybackNavigationSnapshot = null;
         if (shouldPlay && getRemotePlaybackSession() && !forceLocal) {
             const remoteTrack = playlist[index];
@@ -15874,6 +15969,7 @@ export function initMusicPlayer() {
             void requestRemotePlaybackControl('shuffle');
             return;
         }
+        markLocalPlaybackAction();
         const sourceQueue = queueName === 'GENERAL' && !activePlaylistId
             ? playlist
             : activeQueueTracks;
@@ -15914,6 +16010,7 @@ export function initMusicPlayer() {
             showToast('No se puede cambiar la repetición mientras sigues otra reproducción.', true);
             return;
         }
+        markLocalPlaybackAction();
         isRepeatOne = !isRepeatOne;
         audio.loop = isRepeatOne;
         btnRepeatOne.classList.toggle('active', isRepeatOne);
@@ -16131,7 +16228,10 @@ export function initMusicPlayer() {
         const width = progressContainer.clientWidth;
         const clickX = e.offsetX;
         const duration = audio.duration;
-        if (duration) audio.currentTime = (clickX / width) * duration;
+        if (duration) {
+            markLocalPlaybackAction();
+            audio.currentTime = (clickX / width) * duration;
+        }
     });
 
     audio.addEventListener('timeupdate', () => {
@@ -16173,6 +16273,7 @@ export function initMusicPlayer() {
 
     audio.addEventListener('seeked', () => {
         if (!isCurrentAudioSource(getCurrentTrack()) || playbackNavigationSideEffectsPending) return;
+        markLocalPlaybackAction();
         updateDiscordPresence();
         persistPlaybackPosition(true);
         broadcastPlaybackState(true);

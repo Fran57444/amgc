@@ -36,7 +36,8 @@ import {
   PLAYBACK_TRANSFER_AUDIO_TIMEOUT_MS,
   PLAYBACK_TRANSFER_TIMEOUT_MS,
   getPlaybackTransferResumeState,
-  normalizePlaybackDeviceList
+  normalizePlaybackDeviceList,
+  shouldPreferPersistedPlayback
 } from '../src/playbackState.js';
 import {
   createHash,
@@ -1722,6 +1723,7 @@ function removeListenTogetherQueueSession(sessionId, notify = true) {
   const session = listenTogetherQueueSessions.get(sessionId);
   if (!session) return;
   if (session.jamRequestTimer) clearTimeout(session.jamRequestTimer);
+  if (session.disconnectTimer) clearTimeout(session.disconnectTimer);
   listenTogetherQueueSessions.delete(sessionId);
   if (listenTogetherQueueSessionByUser.get(session.hostId) === sessionId) {
     listenTogetherQueueSessionByUser.delete(session.hostId);
@@ -2993,27 +2995,10 @@ app.post('/api/users/status', async (req, res) => {
         const userKey = String(userId);
         const persistedPlayback = (await User.findById(userId).select('lastPlayed').lean())?.lastPlayed;
         const cachedPlayback = playbackStateByUser.get(userKey);
-        const persistedIsNewer = persistedPlayback?.songId && (
-          !cachedPlayback?.songId
-          || (
-            persistedPlayback.transferPending === true
-            && (
-              cachedPlayback.transferPending !== true
-              || cachedPlayback.transferId !== persistedPlayback.transferId
-            )
-          )
-          || (
-            cachedPlayback?.transferPending === true
-            && persistedPlayback.transferPending !== true
-            && cachedPlayback.transferId === persistedPlayback.transferId
-          )
-          || (
-            persistedPlayback.transferId
-            && persistedPlayback.transferId !== cachedPlayback?.transferId
-          )
-          || Number(persistedPlayback.sourceUpdatedAt) > Number(cachedPlayback?.sourceUpdatedAt || 0)
-        );
-        const authoritativePlayback = persistedIsNewer ? persistedPlayback : cachedPlayback;
+        const authoritativePlayback = shouldPreferPersistedPlayback(
+          cachedPlayback,
+          persistedPlayback
+        ) ? persistedPlayback : cachedPlayback;
         if (authoritativePlayback?.songId) {
           playbackStateByUser.set(userKey, authoritativePlayback);
           realtimeIo?.to(`user:${userKey}`).emit('playbackOwnerChanged', {
@@ -5855,6 +5840,38 @@ if (isMainModule) {
     );
     socket.join(`user:${authenticatedUserId}`);
     if (socket.data.canManageUsers) socket.join('admins');
+    const restoredQueueSessionId = listenTogetherQueueSessionByUser.get(authenticatedUserId);
+    const restoredQueueSession = restoredQueueSessionId
+      ? listenTogetherQueueSessions.get(restoredQueueSessionId)
+      : null;
+    if (restoredQueueSession) {
+      const role = restoredQueueSession.hostId === authenticatedUserId
+        ? 'host'
+        : restoredQueueSession.followerId === authenticatedUserId
+          ? 'follower'
+          : null;
+      if (role) {
+        socket.join(restoredQueueSession.room);
+        if (role === 'host') restoredQueueSession.hostSocketId = socket.id;
+        else restoredQueueSession.followerSocketId = socket.id;
+        if (restoredQueueSession.disconnectTimer) {
+          clearTimeout(restoredQueueSession.disconnectTimer);
+          restoredQueueSession.disconnectTimer = null;
+        }
+        socket.emit('listenTogetherQueueSessionRestore', {
+          sessionId: restoredQueueSession.sessionId,
+          role,
+          peerId: role === 'host'
+            ? restoredQueueSession.followerId
+            : restoredQueueSession.hostId,
+          jamActive: restoredQueueSession.jamActive,
+          songIds: [...restoredQueueSession.songIds],
+          upcomingSongIds: [...restoredQueueSession.upcomingSongIds],
+          revision: restoredQueueSession.queueRevision,
+          queueName: restoredQueueSession.queueName
+        });
+      }
+    }
     const refreshFriendIds = async () => {
       const user = await User.findById(authenticatedUserId).select('friends').lean();
       socket.data.friendIds = (user?.friends || []).map(String);
@@ -6092,29 +6109,7 @@ if (isMainModule) {
         } catch (error) {
           console.error('No se pudo recuperar el respaldo de reproducción del usuario.', error);
         }
-        if (
-          persistedPlayback?.songId
-          && (
-            !playback?.songId
-            || (
-              persistedPlayback.transferPending === true
-              && (
-                playback.transferPending !== true
-                || playback.transferId !== persistedPlayback.transferId
-              )
-            )
-            || (
-              playback?.transferPending === true
-              && persistedPlayback.transferPending !== true
-              && playback.transferId === persistedPlayback.transferId
-            )
-            || (
-              persistedPlayback.transferId
-              && persistedPlayback.transferId !== playback?.transferId
-            )
-            || Number(persistedPlayback.sourceUpdatedAt) > Number(playback?.sourceUpdatedAt || 0)
-          )
-        ) {
+        if (shouldPreferPersistedPlayback(playback, persistedPlayback)) {
           playback = persistedPlayback;
           playbackStateByUser.set(authenticatedUserId, playback);
         }
@@ -8232,19 +8227,48 @@ if (isMainModule) {
         }
       }
       emitPlaybackDevicesChanged();
+      const remainingSockets = [...io.sockets.sockets.values()]
+        .some(activeSocket => activeSocket.data.userId === normalizedId);
       const queueSessionId = listenTogetherQueueSessionByUser.get(normalizedId);
       const queueSession = queueSessionId ? listenTogetherQueueSessions.get(queueSessionId) : null;
       if (
+        remainingSockets
+        && queueSession
+        && (
+          (queueSession.hostId === normalizedId && queueSession.hostSocketId === socket.id)
+          || (queueSession.followerId === normalizedId && queueSession.followerSocketId === socket.id)
+        )
+      ) {
+        const replacementSocket = [...io.sockets.sockets.values()].find(activeSocket => (
+          activeSocket.data.userId === normalizedId
+          && activeSocket.id !== socket.id
+          && (
+            queueSession.hostId !== normalizedId
+            || activeSocket.data.playbackDeviceId === playbackStateByUser.get(normalizedId)?.deviceId
+          )
+        ));
+        if (replacementSocket) {
+          if (queueSession.hostId === normalizedId) {
+            queueSession.hostSocketId = replacementSocket.id;
+            replacementSocket.join(queueSession.room);
+          } else {
+            queueSession.followerSocketId = replacementSocket.id;
+            replacementSocket.join(queueSession.room);
+          }
+        }
+      } else if (
         queueSession
         && (
           (queueSession.hostId === normalizedId && queueSession.hostSocketId === socket.id)
           || (queueSession.followerId === normalizedId && queueSession.followerSocketId === socket.id)
         )
       ) {
-        removeListenTogetherQueueSession(queueSession.sessionId);
+        if (queueSession.disconnectTimer) clearTimeout(queueSession.disconnectTimer);
+        queueSession.disconnectTimer = setTimeout(() => {
+          if (listenTogetherQueueSessions.get(queueSession.sessionId) !== queueSession) return;
+          removeListenTogetherQueueSession(queueSession.sessionId);
+        }, 5 * 60 * 1000);
       }
-      const remainingSockets = [...io.sockets.sockets.values()]
-        .some(activeSocket => activeSocket.data.userId === normalizedId);
       if (remainingSockets) return;
       try {
         const user = await User.findByIdAndUpdate(

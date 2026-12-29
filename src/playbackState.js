@@ -60,6 +60,47 @@ export function isPendingPlaybackTakeoverConfirmed(intent, playback, deviceId) {
   );
 }
 
+export function shouldPreferPersistedPlayback(cachedPlayback, persistedPlayback) {
+  if (!persistedPlayback?.songId) return false;
+  if (!cachedPlayback?.songId) return true;
+
+  const cachedDeviceId = String(cachedPlayback.deviceId || '');
+  const persistedDeviceId = String(persistedPlayback.deviceId || '');
+  const devicesDiffer = Boolean(
+    cachedDeviceId
+    && persistedDeviceId
+    && cachedDeviceId !== persistedDeviceId
+  );
+  if (devicesDiffer) {
+    return persistedPlayback.transferPending === true;
+  }
+
+  if (
+    persistedPlayback.transferPending === true
+    && (
+      cachedPlayback.transferPending !== true
+      || persistedPlayback.transferId !== cachedPlayback.transferId
+    )
+  ) {
+    return true;
+  }
+  if (
+    cachedPlayback.transferPending === true
+    && persistedPlayback.transferPending !== true
+    && persistedPlayback.transferId === cachedPlayback.transferId
+  ) {
+    return true;
+  }
+  if (
+    persistedPlayback.transferId
+    && persistedPlayback.transferId !== cachedPlayback.transferId
+  ) {
+    return true;
+  }
+  return Number(persistedPlayback.sourceUpdatedAt || 0)
+    > Number(cachedPlayback.sourceUpdatedAt || 0);
+}
+
 export function isPlaybackTransferConfirmed(
   playback,
   { transferId, targetDeviceId, shouldResumeAfterTransfer } = {}
@@ -99,6 +140,19 @@ export function isStaleDeferredPlaybackOwnerUpdate(update, transferId, deviceId)
 
 export function isNewPlaybackTransfer(transferId, activeTransferId) {
   return Boolean(transferId) && transferId !== activeTransferId;
+}
+
+export function shouldApplyRemotePlaybackUpdate({
+  playback,
+  localActionAt = 0,
+  localPlaybackActive = false,
+  explicitTransfer = false,
+  pendingTakeover = false
+} = {}) {
+  if (!playback?.deviceId) return true;
+  if (explicitTransfer || pendingTakeover) return true;
+  if (!localPlaybackActive || !localActionAt) return true;
+  return false;
 }
 
 export function normalizePlaybackDeviceList(devices = []) {
