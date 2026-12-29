@@ -3,7 +3,7 @@ services:
     name: amgc
     runtime: node
     plan: free
-    buildCommand: npm ci --include=dev && npm run build
+    buildCommand: YOUTUBE_DL_SKIP_DOWNLOAD=1 npm ci --include=dev && mkdir -p node_modules/youtube-dl-exec/bin && curl -fL --retry 3 -o node_modules/youtube-dl-exec/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp && chmod +x node_modules/youtube-dl-exec/bin/yt-dlp && npm run build
     startCommand: npm start
     healthCheckPath: /healthz
     envVars:
@@ -29,6 +29,8 @@ services:
         sync: false
       - key: YOUTUBE_DL_HOST
         value: https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp
+      - key: YOUTUBE_DL_SKIP_DOWNLOAD
+        value: "1"
       - key: INITIAL_ADMIN_USERNAME
         sync: false
       - key: INITIAL_ADMIN_PASSWORD
