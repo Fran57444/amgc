@@ -70,10 +70,37 @@ if (jwtSecret.length < 32) {
 const spotifyEncryptionKey = scryptSync(jwtSecret, 'amgc-spotify-refresh-token', 32);
 let passwordMigrationComplete = false;
 let databaseInitializationPromise = null;
+const processStartedAt = new Date();
+const renderActivity = {
+  pageRequests: 0,
+  apiRequests: 0,
+  monitoredRequests: 0,
+  lastExternalRequestAt: null,
+  lastExternalRequestPath: null,
+  lastMonitorRequestAt: null
+};
+function isMonitorRequest(req) {
+  return String(req.get('user-agent') || '').startsWith('AMGC-Monitor/');
+}
 app.use(cors());
 app.use(compression());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use((req, res, next) => {
+  const isMonitor = isMonitorRequest(req);
+  const isApi = req.path.startsWith('/api/');
+  const isSocket = req.path.startsWith('/socket.io/');
+  if (isMonitor) {
+    renderActivity.monitoredRequests += 1;
+    renderActivity.lastMonitorRequestAt = new Date();
+  } else if (!isSocket) {
+    if (isApi) renderActivity.apiRequests += 1;
+    else renderActivity.pageRequests += 1;
+    renderActivity.lastExternalRequestAt = new Date();
+    renderActivity.lastExternalRequestPath = req.path;
+  }
+  next();
+});
 if (desktopDownloaderOnly) {
   app.use((req, res, next) => {
     if ((req.method === 'POST' && req.path === '/desktop/yt-download')
@@ -1449,7 +1476,13 @@ app.use('/api', async (req, res, next) => {
 });
 
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', database: isDatabaseReady() ? 'connected' : 'disconnected' });
+  res.json({
+    status: 'ok',
+    database: isDatabaseReady() ? 'connected' : 'disconnected',
+    processStartedAt,
+    realtimeConnections: realtimeIo ? realtimeIo.engine.clientsCount : 0,
+    activity: renderActivity
+  });
 });
 
 const messageSchema = new mongoose.Schema({
@@ -2636,6 +2669,33 @@ app.get('/api/users', async (req, res) => {
     }));
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/users/presence-summary', async (req, res) => {
+  try {
+    const canManageUsers = Boolean(req.user.isAdmin || req.user.permissions?.includes('manage_users'));
+    let users;
+    if (canManageUsers) {
+      users = await User.find().select('_id username isOnline lastActive').lean();
+    } else {
+      const actor = await User.findById(req.user._id).select('friends').lean();
+      const visibleUserIds = [req.user._id, ...(actor?.friends || [])];
+      users = await User.find({ _id: { $in: visibleUserIds } })
+        .select('_id username isOnline lastActive')
+        .lean();
+    }
+    const onlineUsers = users.filter(user => user.isOnline === true);
+    res.json({
+      onlineCount: onlineUsers.length,
+      onlineUsers: onlineUsers.map(user => ({
+        _id: user._id,
+        username: user.username,
+        lastActive: user.lastActive
+      }))
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
   }
 });
 

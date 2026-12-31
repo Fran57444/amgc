@@ -9,6 +9,11 @@ const appIcon = path.resolve(monitorDirectory, '..', 'public', 'chaos.ico');
 const dataDirectory = process.env.MONITOR_DATA_DIR || path.join(monitorDirectory, 'data');
 const logFile = path.join(dataDirectory, 'events.jsonl');
 const target = (process.env.MONITOR_TARGET || 'https://mmamgc.onrender.com').replace(/\/+$/, '');
+const authToken = String(process.env.MONITOR_AUTH_TOKEN || '').trim();
+const monitorUsername = String(process.env.MONITOR_USERNAME || '').trim();
+const monitorPassword = String(process.env.MONITOR_PASSWORD || '').trim();
+let currentAuthToken = authToken;
+let tokenRefreshPromise = null;
 const port = Number(process.env.PORT || process.env.MONITOR_PORT || 3001);
 const pollInterval = Math.max(5000, Number(process.env.MONITOR_POLL_INTERVAL_MS || 15000));
 const autoCheck = process.env.MONITOR_AUTO_CHECK === 'true';
@@ -61,7 +66,10 @@ async function probe(name, url, options = {}) {
     try {
         const response = await fetch(url, {
             method: options.method || 'GET',
-            headers: options.headers,
+            headers: {
+                'User-Agent': 'AMGC-Monitor/1.0',
+                ...(options.headers || {})
+            },
             signal: controller.signal,
             redirect: 'follow'
         });
@@ -72,6 +80,7 @@ async function probe(name, url, options = {}) {
         } catch {
             body = '';
         }
+
         let parsed = null;
         try {
             parsed = body ? JSON.parse(body) : null;
@@ -81,11 +90,15 @@ async function probe(name, url, options = {}) {
         const routing = response.headers.get('x-render-routing') || '';
         const origin = response.headers.get('x-render-origin-server') || '';
         const ok = response.ok;
+        const protectedAuthProbe = (name === 'API autenticada' || name === 'Presencia usuarios')
+            && response.status === 401
+            && parsed?.error === 'Debes iniciar sesión para continuar.';
         const data = {
             name,
             url,
             status: response.status,
-            ok,
+            ok: ok || protectedAuthProbe,
+            expectedUnauthorized: protectedAuthProbe,
             durationMs,
             routing,
             origin,
@@ -96,10 +109,16 @@ async function probe(name, url, options = {}) {
             lastKnownRenderActivityAt = data.checkedAt;
             lastActivitySource = `comprobación ${name}`;
         }
-        if (!ok) {
+        if (!ok && !protectedAuthProbe) {
             addEvent('error', `${name} respondió ${response.status}`, data);
         } else {
-            addEvent('success', `${name} respondió ${response.status}`, data);
+            addEvent(
+                protectedAuthProbe ? 'info' : 'success',
+                protectedAuthProbe
+                    ? `${name} protegida correctamente (${response.status})`
+                    : `${name} respondió ${response.status}`,
+                data
+            );
         }
         return data;
     } catch (error) {
@@ -120,23 +139,145 @@ async function probe(name, url, options = {}) {
     }
 }
 
+async function refreshAuthToken() {
+    if (!currentAuthToken) return null;
+    if (tokenRefreshPromise) return tokenRefreshPromise;
+    tokenRefreshPromise = (async () => {
+        try {
+            const response = await fetch(`${target}/api/auth/desktop-session/refresh`, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${currentAuthToken}`,
+                    'X-AMGC-Client': 'desktop',
+                    'User-Agent': 'AMGC-Monitor/1.0'
+                }
+            });
+            if (!response.ok) return null;
+            const payload = await response.json();
+            if (typeof payload.token !== 'string' || !payload.token) return null;
+            currentAuthToken = payload.token;
+            addEvent('success', 'Token de monitor renovado', {
+                checkedAt: new Date().toISOString()
+            });
+            return currentAuthToken;
+        } catch (error) {
+            addEvent('error', 'No se pudo renovar el token del monitor', {
+                error: error.message
+            });
+            return null;
+        } finally {
+            tokenRefreshPromise = null;
+        }
+    })();
+    return tokenRefreshPromise;
+}
+
+async function acquireAuthToken() {
+    if (currentAuthToken) return currentAuthToken;
+    if (!monitorUsername || !monitorPassword) return null;
+    try {
+        const response = await fetch(`${target}/api/auth/login`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-AMGC-Client': 'desktop',
+                'User-Agent': 'AMGC-Monitor/1.0'
+            },
+            body: JSON.stringify({
+                username: monitorUsername,
+                password: monitorPassword
+            })
+        });
+        if (!response.ok) return null;
+        const payload = await response.json();
+        if (typeof payload.token !== 'string' || !payload.token) return null;
+        currentAuthToken = payload.token;
+        addEvent('success', 'Sesión de monitor iniciada', {
+            checkedAt: new Date().toISOString()
+        });
+        return currentAuthToken;
+    } catch {
+        return null;
+    }
+}
+
+function isExpiredOrUnauthorized(check) {
+    return check?.status === 401
+        || Boolean(check?.body?.error && /expir|sesión|iniciar sesión/i.test(check.body.error));
+}
+
 async function runChecks() {
     addEvent('info', 'Comprobación iniciada', { target });
+    await acquireAuthToken();
     const page = await probe('Página', `${target}/`);
     const health = await probe('Health', `${target}/healthz`);
+    const activity = await probe('Actividad Render', `${target}/api/health`);
     const api = await probe('API pública', `${target}/api/songs`);
-    const auth = await probe('API autenticada', `${target}/api/auth/me`);
+    let auth = await probe('API autenticada', `${target}/api/auth/me`, {
+        headers: currentAuthToken
+            ? { Authorization: `Bearer ${currentAuthToken}` }
+            : undefined
+    });
+    if (isExpiredOrUnauthorized(auth)) {
+        const renewedToken = await refreshAuthToken();
+        if (renewedToken) {
+            auth = await probe('API autenticada', `${target}/api/auth/me`, {
+                headers: { Authorization: `Bearer ${renewedToken}` }
+            });
+        }
+    }
+    const presence = await probe('Presencia usuarios', `${target}/api/users/presence-summary`, {
+        headers: currentAuthToken
+            ? { Authorization: `Bearer ${currentAuthToken}` }
+            : undefined
+    });
+    let presenceData = presence.body;
+    if (presence.status === 404 && auth.ok) {
+        const ownUser = auth.body || {};
+        const friendCheck = await probe(
+            'Presencia amigos',
+            `${target}/api/users/friends/${encodeURIComponent(String(ownUser._id || ''))}`,
+            {
+                headers: currentAuthToken
+                    ? { Authorization: `Bearer ${currentAuthToken}` }
+                    : undefined
+            }
+        );
+        const friends = Array.isArray(friendCheck.body) ? friendCheck.body : [];
+        const onlineUsers = [
+            ...(ownUser.isOnline === true ? [ownUser] : []),
+            ...friends.filter(friend => friend.isOnline === true)
+        ];
+        presenceData = {
+            onlineCount: onlineUsers.length,
+            onlineUsers: onlineUsers.map(user => ({
+                _id: user._id,
+                username: user.username,
+                lastActive: user.lastActive
+            }))
+        };
+        presence.fallback = true;
+        presence.status = friendCheck.ok ? 200 : friendCheck.status;
+        presence.ok = friendCheck.ok;
+        presence.body = presenceData;
+        addEvent(friendCheck.ok ? 'info' : 'warning', 'Presencia obtenida mediante endpoints existentes', {
+            fallbackUrl: friendCheck.url,
+            onlineCount: presenceData.onlineCount
+        });
+    }
     const socket = await probe('Socket.IO', `${target}/socket.io/?EIO=4&transport=polling`);
     const summary = {
         target,
         checkedAt: new Date().toISOString(),
         page,
         health,
+        activity,
         api,
         auth,
+        presence,
         socket
     };
-    const checks = [page, health, api, auth, socket];
+    const checks = [page, health, activity, api, auth, presence, socket];
     const starting = checks.some(check => (
         check.status === 503
         && (
@@ -151,6 +292,8 @@ async function runChecks() {
         && check.status !== 401
         && check.status !== 403
     ));
+    const onlineCount = Number(presenceData?.onlineCount);
+    const hasOnlineUsers = Number.isFinite(onlineCount) && onlineCount > 0;
     const nextStatus = starting
         ? 'encendiendo'
         : healthy
@@ -162,6 +305,11 @@ async function runChecks() {
     latestRenderStatus = nextStatus;
     summary.render = {
         status: nextStatus,
+        hasOnlineUsers,
+        onlineCount: Number.isFinite(onlineCount) ? onlineCount : null,
+        onlineUsers: Array.isArray(presenceData?.onlineUsers)
+            ? presenceData.onlineUsers
+            : [],
         lastKnownActivityAt: lastKnownRenderActivityAt,
         lastActivitySource,
         estimatedSleepAt: lastKnownRenderActivityAt
@@ -179,6 +327,7 @@ async function runChecks() {
         `Render: ${nextStatus}`,
         summary
     );
+    broadcastState();
     return summary;
 }
 
@@ -189,6 +338,17 @@ function sendJson(response, statusCode, value) {
         'Cache-Control': 'no-store'
     });
     response.end(JSON.stringify(value));
+}
+
+function broadcastState() {
+    const payload = `data: ${JSON.stringify({
+        type: 'state',
+        target,
+        renderStatus: latestRenderStatus,
+        latestCheck,
+        renderIdleMinutes
+    })}\n\n`;
+    for (const response of clients) response.write(payload);
 }
 
 const server = http.createServer(async (request, response) => {

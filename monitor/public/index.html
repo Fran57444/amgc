@@ -194,6 +194,7 @@
                 <div id="render-status"><span class="status warn">Cargando</span></div>
                 <div class="timer" id="sleep-timer">Calculando actividad...</div>
                 <div class="muted" id="render-note"></div>
+                <div class="muted" id="activity-evidence">Esperando evidencia de actividad...</div>
             </section>
             <section class="panel">
                 <h2>Actividad reciente</h2>
@@ -239,18 +240,32 @@
         return 'bad';
     }
     function renderCards(check) {
-        const entries = [check?.page, check?.health, check?.api, check?.auth, check?.socket].filter(Boolean);
+        const entries = [check?.page, check?.health, check?.activity, check?.api, check?.auth, check?.presence, check?.socket].filter(Boolean);
         document.getElementById('cards').innerHTML = entries.map(item => {
             const cls = statusClass(item.ok, item.status);
-            const label = item.ok ? 'Disponible' : item.status ? `HTTP ${item.status}` : 'Sin conexión';
+            const label = item.expectedUnauthorized
+                ? 'Protegida'
+                : item.ok
+                    ? 'Disponible'
+                    : item.status
+                        ? `HTTP ${item.status}`
+                        : 'Sin conexión';
             return `<article class="card"><div class="card-label">${escapeHtml(item.name)}</div><div class="card-value ${cls}">${label}</div><div class="card-meta">${item.durationMs || 0} ms</div></article>`;
         }).join('');
     }
+    function renderActivityEvidence(check) {
+        const activity = check?.activity?.body?.activity;
+        const realtime = check?.activity?.body?.realtimeConnections;
+        if (!activity) return;
+        setText('activity-evidence',
+            `Solicitudes externas API: ${activity.apiRequests || 0} · página: ${activity.pageRequests || 0} · sockets: ${realtime || 0} · última externa: ${activity.lastExternalRequestAt ? new Date(activity.lastExternalRequestAt).toLocaleTimeString() : 'sin registro'}`
+        );
+    }
     function renderEndpoints(check) {
-        const entries = [check?.page, check?.health, check?.api, check?.auth, check?.socket].filter(Boolean);
+        const entries = [check?.page, check?.health, check?.activity, check?.api, check?.auth, check?.presence, check?.socket].filter(Boolean);
         document.getElementById('endpoint-list').innerHTML = entries.map(item => {
             const cls = statusClass(item.ok, item.status);
-            return `<div class="endpoint"><code>${escapeHtml(item.name)} · ${escapeHtml(item.url)}</code><span class="status ${cls}">${item.ok ? 'OK' : item.status || 'ERROR'}</span><strong>${item.durationMs || 0} ms</strong><time>${escapeHtml(new Date(item.checkedAt).toLocaleString())}</time></div>`;
+            return `<div class="endpoint"><code>${escapeHtml(item.name)} · ${escapeHtml(item.url)}</code><span class="status ${cls}">${item.expectedUnauthorized ? 'PROTEGIDA' : item.ok ? 'OK' : item.status || 'ERROR'}</span><strong>${item.durationMs || 0} ms</strong><time>${escapeHtml(new Date(item.checkedAt).toLocaleString())}</time></div>`;
         }).join('');
     }
     function renderRenderState(data) {
@@ -261,6 +276,11 @@
         setText('render-note', render?.note || `Se estima hibernación tras ${data.renderIdleMinutes || 15} minutos sin actividad.`);
     }
     function updateTimer() {
+        const render = state.latest?.render;
+        if (render?.hasOnlineUsers) {
+            setText('sleep-timer', `Actividad detectada · ${render.onlineCount} usuario${render.onlineCount === 1 ? '' : 's'} en línea`);
+            return;
+        }
         const target = state.latest?.render?.estimatedSleepAt;
         if (!target) {
             setText('sleep-timer', 'Sin actividad válida para calcular el temporizador.');
@@ -289,11 +309,12 @@
     }
     function applyState(data) {
         state.events = data.events || [];
-        state.latest = data.latestCheck?.render || null;
+        state.latest = data.latestCheck || null;
         state.target = data.target || '';
         setText('target', `Objetivo: ${state.target}`);
         renderCards(data.latestCheck);
         renderEndpoints(data.latestCheck);
+        renderActivityEvidence(data.latestCheck);
         renderRenderState(data);
         renderLogs();
         updateTimer();
@@ -339,11 +360,29 @@
     stream.onmessage = event => {
         const payload = JSON.parse(event.data);
         if (payload.type === 'snapshot') state.events = payload.events || [];
-        else state.events.push(payload);
+        else if (payload.type === 'state') {
+            applyState({
+                target: payload.target,
+                renderStatus: payload.renderStatus,
+                latestCheck: payload.latestCheck,
+                renderIdleMinutes: payload.renderIdleMinutes,
+                events: state.events
+            });
+            return;
+        } else {
+            state.events.push(payload);
+        }
         renderLogs();
+    };
+    stream.onerror = () => {
+        setText('target', 'Conexión SSE perdida. Reconectando automáticamente...');
+    };
+    stream.onopen = () => {
+        loadState();
     };
     loadState();
     setInterval(updateTimer, 1000);
+    setInterval(loadState, 5000);
 </script>
 </body>
 </html>
