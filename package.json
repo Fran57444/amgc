@@ -26,7 +26,8 @@
     "lint": "oxlint",
     "test:playback": "node --test tests/playbackQueue.test.js tests/playbackState.test.js tests/lyricsTiming.test.js",
     "test:updater": "node --test tests/desktopUpdater.test.js tests/desktopAuthSession.test.js",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "monitor": "node monitor/server.js"
   },
   "build": {
     "appId": "com.fran57444.amgc",

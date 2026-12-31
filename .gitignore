@@ -10,6 +10,7 @@ node_modules
 dist
 dist-ssr
 dist-electron
+monitor/data/
 electron/update-config.json
 mobile/
 android/

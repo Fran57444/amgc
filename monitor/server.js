@@ -1,0 +1,350 @@
+import http from 'node:http';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const monitorDirectory = path.dirname(fileURLToPath(import.meta.url));
+const publicDirectory = path.join(monitorDirectory, 'public');
+const appIcon = path.resolve(monitorDirectory, '..', 'public', 'chaos.ico');
+const dataDirectory = process.env.MONITOR_DATA_DIR || path.join(monitorDirectory, 'data');
+const logFile = path.join(dataDirectory, 'events.jsonl');
+const target = (process.env.MONITOR_TARGET || 'https://mmamgc.onrender.com').replace(/\/+$/, '');
+const port = Number(process.env.PORT || process.env.MONITOR_PORT || 3001);
+const pollInterval = Math.max(5000, Number(process.env.MONITOR_POLL_INTERVAL_MS || 15000));
+const autoCheck = process.env.MONITOR_AUTO_CHECK === 'true';
+const renderIdleMinutes = Math.max(1, Number(process.env.RENDER_FREE_IDLE_MINUTES || 15));
+const maxEvents = Math.max(50, Number(process.env.MONITOR_MAX_EVENTS || 500));
+const events = [];
+const clients = new Set();
+let latestCheck = null;
+let latestRenderStatus = 'desconocido';
+let lastKnownRenderActivityAt = null;
+let lastActivitySource = 'sin actividad';
+
+await fs.mkdir(dataDirectory, { recursive: true });
+
+try {
+    const stored = await fs.readFile(logFile, 'utf8');
+    stored.trim().split('\n').filter(Boolean).slice(-maxEvents).forEach(line => {
+        try {
+            events.push(JSON.parse(line));
+        } catch {
+            // Ignore corrupt historical records.
+        }
+    });
+} catch (error) {
+    if (error.code !== 'ENOENT') console.error('No se pudo leer el historial del monitor:', error);
+}
+
+function addEvent(type, message, details = {}) {
+    const event = {
+        id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        timestamp: new Date().toISOString(),
+        type,
+        message,
+        details
+    };
+    events.push(event);
+    while (events.length > maxEvents) events.shift();
+    fs.appendFile(logFile, `${JSON.stringify(event)}\n`).catch(error => {
+        console.error('No se pudo persistir el evento del monitor:', error);
+    });
+    const payload = `data: ${JSON.stringify(event)}\n\n`;
+    for (const response of clients) response.write(payload);
+    return event;
+}
+
+async function probe(name, url, options = {}) {
+    const startedAt = performance.now();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), options.timeoutMs || 12000);
+    try {
+        const response = await fetch(url, {
+            method: options.method || 'GET',
+            headers: options.headers,
+            signal: controller.signal,
+            redirect: 'follow'
+        });
+        const durationMs = Math.round(performance.now() - startedAt);
+        let body = '';
+        try {
+            body = (await response.text()).slice(0, 500);
+        } catch {
+            body = '';
+        }
+        let parsed = null;
+        try {
+            parsed = body ? JSON.parse(body) : null;
+        } catch {
+            parsed = null;
+        }
+        const routing = response.headers.get('x-render-routing') || '';
+        const origin = response.headers.get('x-render-origin-server') || '';
+        const ok = response.ok;
+        const data = {
+            name,
+            url,
+            status: response.status,
+            ok,
+            durationMs,
+            routing,
+            origin,
+            body: parsed || body,
+            checkedAt: new Date().toISOString()
+        };
+        if (ok) {
+            lastKnownRenderActivityAt = data.checkedAt;
+            lastActivitySource = `comprobación ${name}`;
+        }
+        if (!ok) {
+            addEvent('error', `${name} respondió ${response.status}`, data);
+        } else {
+            addEvent('success', `${name} respondió ${response.status}`, data);
+        }
+        return data;
+    } catch (error) {
+        const durationMs = Math.round(performance.now() - startedAt);
+        const data = {
+            name,
+            url,
+            status: 0,
+            ok: false,
+            durationMs,
+            error: error.name === 'AbortError' ? 'Timeout' : error.message,
+            checkedAt: new Date().toISOString()
+        };
+        addEvent('error', `${name} no pudo conectarse`, data);
+        return data;
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+async function runChecks() {
+    addEvent('info', 'Comprobación iniciada', { target });
+    const page = await probe('Página', `${target}/`);
+    const health = await probe('Health', `${target}/healthz`);
+    const api = await probe('API pública', `${target}/api/songs`);
+    const auth = await probe('API autenticada', `${target}/api/auth/me`);
+    const socket = await probe('Socket.IO', `${target}/socket.io/?EIO=4&transport=polling`);
+    const summary = {
+        target,
+        checkedAt: new Date().toISOString(),
+        page,
+        health,
+        api,
+        auth,
+        socket
+    };
+    const checks = [page, health, api, auth, socket];
+    const starting = checks.some(check => (
+        check.status === 503
+        && (
+            check.routing === 'hibernate-wake-error'
+            || String(check.body?.status || '').toLowerCase() === 'starting'
+        )
+    ));
+    const healthy = Boolean(health.ok || (page.ok && api.ok));
+    const unavailable = checks.every(check => (
+        !check.ok
+        && check.status !== 429
+        && check.status !== 401
+        && check.status !== 403
+    ));
+    const nextStatus = starting
+        ? 'encendiendo'
+        : healthy
+            ? 'encendido'
+            : unavailable
+                ? 'apagado'
+                : 'encendiendo';
+    latestCheck = summary;
+    latestRenderStatus = nextStatus;
+    summary.render = {
+        status: nextStatus,
+        lastKnownActivityAt: lastKnownRenderActivityAt,
+        lastActivitySource,
+        estimatedSleepAt: lastKnownRenderActivityAt
+            ? new Date(new Date(lastKnownRenderActivityAt).getTime() + renderIdleMinutes * 60000).toISOString()
+            : null,
+        idleMinutes: renderIdleMinutes,
+        note: 'El temporizador es una estimación: Render puede recibir tráfico externo además del monitor.'
+    };
+    addEvent(
+        nextStatus === 'encendido'
+            ? 'success'
+            : nextStatus === 'encendiendo'
+                ? 'warning'
+                : 'error',
+        `Render: ${nextStatus}`,
+        summary
+    );
+    return summary;
+}
+
+function sendJson(response, statusCode, value) {
+    response.writeHead(statusCode, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+        'Cache-Control': 'no-store'
+    });
+    response.end(JSON.stringify(value));
+}
+
+const server = http.createServer(async (request, response) => {
+    const requestUrl = new URL(request.url, `http://${request.headers.host}`);
+    if (request.method === 'OPTIONS') {
+        response.writeHead(204, {
+            'Access-Control-Allow-Origin': '*',
+            'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+            'Access-Control-Allow-Headers': 'Content-Type'
+        });
+        response.end();
+        return;
+    }
+    if (request.method === 'GET' && requestUrl.pathname === '/api/events') {
+        response.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive'
+        });
+        response.write(`data: ${JSON.stringify({ type: 'snapshot', events })}\n\n`);
+        clients.add(response);
+        request.on('close', () => clients.delete(response));
+        return;
+    }
+    if (request.method === 'GET' && requestUrl.pathname === '/api/state') {
+        sendJson(response, 200, {
+            target,
+            pollInterval,
+            autoCheck,
+            renderStatus: latestRenderStatus,
+            latestCheck,
+            renderIdleMinutes,
+            events
+        });
+        return;
+    }
+    if (request.method === 'POST' && requestUrl.pathname === '/api/activity') {
+        let raw = '';
+        for await (const chunk of request) {
+            raw += chunk;
+            if (raw.length > 100_000) {
+                sendJson(response, 413, { error: 'Payload demasiado grande.' });
+                return;
+            }
+        }
+        try {
+            const payload = JSON.parse(raw || '{}');
+            const now = new Date().toISOString();
+            lastKnownRenderActivityAt = now;
+            lastActivitySource = String(payload.source || 'actividad externa');
+            addEvent('activity', `Actividad registrada: ${lastActivitySource}`, {
+                target,
+                source: lastActivitySource,
+                path: payload.path || '',
+                method: payload.method || '',
+                checkedAt: now
+            });
+            sendJson(response, 202, { accepted: true, checkedAt: now });
+        } catch {
+            sendJson(response, 400, { error: 'JSON inválido.' });
+        }
+        return;
+    }
+    if (request.method === 'POST' && requestUrl.pathname === '/api/check') {
+        sendJson(response, 200, await runChecks());
+        return;
+    }
+    if (request.method === 'POST' && requestUrl.pathname === '/api/wake') {
+        addEvent('info', 'Despertar manual solicitado', { target });
+        const startedAt = Date.now();
+        const wakeProbe = await probe('Despertar Render', `${target}/healthz`, { timeoutMs: 30000 });
+        if (!wakeProbe.ok) {
+            const pageProbe = await probe('Despertar página', `${target}/`, { timeoutMs: 30000 });
+            wakeProbe.pageStatus = pageProbe.status;
+        }
+        const data = await runChecks();
+        addEvent(
+            wakeProbe.ok ? 'success' : 'warning',
+            wakeProbe.ok ? 'Render despertó correctamente' : 'Render sigue respondiendo con error',
+            { durationMs: Date.now() - startedAt, wakeProbe, latestCheck: data }
+        );
+        sendJson(response, 200, data);
+        return;
+    }
+    if (request.method === 'POST' && requestUrl.pathname === '/api/program-error') {
+        let raw = '';
+        for await (const chunk of request) {
+            raw += chunk;
+            if (raw.length > 100_000) {
+                sendJson(response, 413, { error: 'Payload demasiado grande.' });
+                return;
+            }
+        }
+        try {
+            const payload = JSON.parse(raw || '{}');
+            addEvent('program-error', String(payload.message || 'Error del programa'), {
+                source: payload.source,
+                stack: payload.stack,
+                url: payload.url,
+                userAgent: payload.userAgent,
+                metadata: payload.metadata
+            });
+            sendJson(response, 202, { accepted: true });
+        } catch {
+            sendJson(response, 400, { error: 'JSON inválido.' });
+        }
+        return;
+    }
+    if (request.method === 'GET' && requestUrl.pathname === '/healthz') {
+        sendJson(response, 200, { status: 'ok', target, events: events.length });
+        return;
+    }
+    if (request.method === 'GET' && requestUrl.pathname === '/favicon.ico') {
+        try {
+            const content = await fs.readFile(appIcon);
+            response.writeHead(200, { 'Content-Type': 'image/x-icon', 'Cache-Control': 'public, max-age=86400' });
+            response.end(content);
+            return;
+        } catch {
+            sendJson(response, 404, { error: 'Icono no encontrado.' });
+            return;
+        }
+    }
+    const relativePath = requestUrl.pathname === '/' ? 'index.html' : requestUrl.pathname.replace(/^\/+/, '');
+    const filePath = path.resolve(publicDirectory, relativePath);
+    if (filePath !== publicDirectory && !filePath.startsWith(`${publicDirectory}${path.sep}`)) {
+        sendJson(response, 403, { error: 'Ruta no permitida.' });
+        return;
+    }
+    try {
+        const content = await fs.readFile(filePath);
+        const extension = path.extname(filePath);
+        const contentTypes = {
+            '.html': 'text/html; charset=utf-8',
+            '.css': 'text/css; charset=utf-8',
+            '.js': 'application/javascript; charset=utf-8'
+        };
+        response.writeHead(200, { 'Content-Type': contentTypes[extension] || 'application/octet-stream' });
+        response.end(content);
+    } catch {
+        sendJson(response, 404, { error: 'No encontrado.' });
+    }
+});
+
+server.listen(port, '0.0.0.0', () => {
+    addEvent('info', `Monitor iniciado en puerto ${port}`, { target });
+    void runChecks();
+    if (autoCheck) setInterval(() => void runChecks(), pollInterval).unref();
+});
+
+server.on('error', error => {
+    if (error.code === 'EADDRINUSE') {
+        console.error(`El puerto ${port} ya está ocupado. Usa otro puerto con MONITOR_PORT, por ejemplo: MONITOR_PORT=3002 npm run monitor`);
+        process.exitCode = 1;
+        return;
+    }
+    console.error('No se pudo iniciar el monitor:', error);
+    process.exitCode = 1;
+});

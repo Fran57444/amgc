@@ -1,4 +1,5 @@
 import { io } from 'socket.io-client';
+import { reportProgramError, reportRenderActivity } from './monitorReporter.js';
 import {
     getOfflineFriends,
     getOfflineLibrary,
@@ -379,6 +380,10 @@ export function initMusicPlayer() {
         connectRealtime();
     });
     socket.off('connect').on('connect', async () => {
+        reportRenderActivity('Socket.IO conectado', {
+            url: import.meta.env.VITE_SOCKET_URL || window.location.origin,
+            method: 'SOCKET'
+        });
         playbackOwnerConfirmed = false;
         accountQueueDeviceId = null;
         restoreAccountQueueCache();
@@ -476,8 +481,18 @@ export function initMusicPlayer() {
             if (controller.signal.aborted && !callerSignal?.aborted) {
                 const timeoutError = new Error(`La solicitud tardó más de ${timeoutMs} ms.`);
                 timeoutError.name = 'TimeoutError';
+                reportProgramError(timeoutError.message, {
+                    source: 'apiFetch',
+                    url,
+                    status: 0
+                });
                 throw timeoutError;
             }
+            reportProgramError(error?.message || 'Fallo de red', {
+                source: 'apiFetch',
+                url,
+                status: 0
+            });
             throw error;
         } finally {
             if (timeout) clearTimeout(timeout);
@@ -499,6 +514,20 @@ export function initMusicPlayer() {
                 const overlay = document.getElementById('auth-overlay');
                 if (overlay) overlay.style.display = 'flex';
             }
+        }
+        if (response.status === 503 || response.status === 429 || response.status >= 500) {
+            reportProgramError(`La API respondió ${response.status}`, {
+                source: 'apiFetch',
+                url,
+                status: response.status
+            });
+        }
+        if (response.ok) {
+            reportRenderActivity(`API ${String(url).replace(API_URL, '') || '/'}`, {
+                url,
+                method: String(options.method || 'GET').toUpperCase(),
+                status: response.status
+            });
         }
         return response;
     };
@@ -5790,19 +5819,24 @@ export function initMusicPlayer() {
                 && !listeningTogetherUserId
             ) publishAccountQueueSnapshot();
         });
-        socket.off('accountQueueAddCommand').on('accountQueueAddCommand', async ({ songId } = {}, acknowledge = () => {}) => {
+        socket.off('accountQueueAddCommand').on('accountQueueAddCommand', async ({ songId, songIds } = {}, acknowledge = () => {}) => {
             if (getRemotePlaybackSession() || listeningTogetherUserId) {
                 acknowledge({ success: false, error: 'La reproducción cambió de dispositivo.' });
                 return;
             }
-            const track = playlist.find(item => String(item._id || item.id) === String(songId || ''));
-            if (!track) {
+            const requestedSongIds = Array.isArray(songIds)
+                ? songIds.map(id => String(id || '')).filter(Boolean)
+                : [String(songId || '')].filter(Boolean);
+            const tracks = requestedSongIds.map(requestedSongId => (
+                playlist.find(item => String(item._id || item.id) === requestedSongId)
+            ));
+            if (!tracks.length || tracks.some(track => !track)) {
                 acknowledge({ success: false, error: 'La canción no está disponible en esta biblioteca.' });
                 return;
             }
             const previousQueue = [...customQueue];
             const previousRevision = accountQueueRevision;
-            const success = addTrackToQueue(track, false, true);
+            const success = tracks.every(track => addTrackToQueue(track, false, true));
             if (!success) {
                 acknowledge({ success: false, error: 'No se pudo añadir la canción a la cola.' });
                 return;

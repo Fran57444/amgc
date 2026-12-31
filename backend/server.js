@@ -865,6 +865,7 @@ function getSpotifyLikedTracksCacheItem(track) {
   return {
     id: track.id,
     name: track.name,
+    duration_ms: Math.max(0, Number(track.duration_ms) || 0),
     artists: (track.artists || []).map(artist => ({ name: artist?.name || '' })),
     album: {
       name: track.album?.name || '',
@@ -5825,7 +5826,9 @@ if (isMainModule) {
       if (!user) return next(new Error('La cuenta asociada ya no existe.'));
       socket.data.userId = String(user._id);
       socket.data.canManageUsers = Boolean(user.isAdmin || user.permissions?.includes('manage_users'));
-      socket.data.tokenExpiresAt = payload.exp * 1000;
+      socket.data.tokenExpiresAt = Number.isFinite(Number(payload.exp))
+        ? Number(payload.exp) * 1000
+        : null;
       return next();
     } catch {
       return next(new Error('La sesión no es válida o ha expirado.'));
@@ -5834,10 +5837,13 @@ if (isMainModule) {
 
   io.on('connection', (socket) => {
     const authenticatedUserId = socket.data.userId;
-    const tokenExpiryTimer = setTimeout(
-      () => socket.disconnect(true),
-      Math.max(0, socket.data.tokenExpiresAt - Date.now())
-    );
+    const tokenExpiresAt = Number(socket.data.tokenExpiresAt);
+    const tokenExpiryDelay = Number.isFinite(tokenExpiresAt)
+      ? Math.max(0, tokenExpiresAt - Date.now())
+      : null;
+    const tokenExpiryTimer = tokenExpiryDelay === null
+      ? null
+      : setTimeout(() => socket.disconnect(true), tokenExpiryDelay);
     socket.join(`user:${authenticatedUserId}`);
     if (socket.data.canManageUsers) socket.join('admins');
     const restoredQueueSessionId = listenTogetherQueueSessionByUser.get(authenticatedUserId);
@@ -6526,6 +6532,21 @@ if (isMainModule) {
             .lean()).map(song => String(song._id).toLowerCase()));
           if (uniqueSongIds.some(songId => !availableSongIds.has(songId))) {
             return { success: false, error: 'Una o más canciones ya no están disponibles.' };
+          }
+          const ownerSocket = getPlaybackOwnerSocket(playback);
+          if (ownerSocket && ownerSocket.id !== socket.id) {
+            const ownerResult = await new Promise(resolve => {
+              ownerSocket.timeout(15000).emit('accountQueueAddCommand', {
+                songIds: normalizedSongIds
+              }, (deliveryError, response) => {
+                resolve(deliveryError
+                  ? { success: false, ownerUnresponsive: true, error: 'El dispositivo que reproduce no respondió.' }
+                  : response || { success: false, error: 'No se pudo aplicar el cambio de cola.' });
+              });
+            });
+            if (!ownerResult.success) return ownerResult;
+            const snapshot = await getFreshAccountQueueSnapshot();
+            return { success: true, revision: snapshot.revision, snapshot };
           }
           for (let attempt = 0; attempt < 3; attempt += 1) {
             const previousQueue = await getFreshAccountQueueSnapshot();
@@ -8158,13 +8179,14 @@ if (isMainModule) {
       }
     });
     socket.on('disconnect', async () => {
-      clearTimeout(tokenExpiryTimer);
+      if (tokenExpiryTimer) clearTimeout(tokenExpiryTimer);
       const normalizedId = socket.data.userId;
       if (!normalizedId) return;
       const playback = playbackStateByUser.get(normalizedId);
       const transferTarget = playbackTransferTargetByUser.get(normalizedId);
       if (
-        transferTarget?.deviceId === socket.data.playbackDeviceId
+        transferTarget
+        && transferTarget.deviceId === socket.data.playbackDeviceId
         && transferTarget.socketId === socket.id
       ) {
         try {
