@@ -2675,6 +2675,12 @@ app.get('/api/users', async (req, res) => {
 app.get('/api/users/presence-summary', async (req, res) => {
   try {
     const presenceCutoff = new Date(Date.now() - 2 * 60 * 1000);
+    const activeSocketUserIds = new Set(
+      [...(realtimeIo?.sockets?.sockets?.values() || [])]
+        .map(socket => socket.data.userId)
+        .filter(Boolean)
+        .map(String)
+    );
     const canManageUsers = Boolean(req.user.isAdmin || req.user.permissions?.includes('manage_users'));
     let users;
     if (canManageUsers) {
@@ -2687,9 +2693,12 @@ app.get('/api/users/presence-summary', async (req, res) => {
         .lean();
     }
     const onlineUsers = users.filter(user => (
-      user.isOnline === true
-      && user.lastActive
-      && new Date(user.lastActive) >= presenceCutoff
+      activeSocketUserIds.has(String(user._id))
+      || (
+        user.isOnline === true
+        && user.lastActive
+        && new Date(user.lastActive) >= presenceCutoff
+      )
     ));
     res.json({
       onlineCount: onlineUsers.length,

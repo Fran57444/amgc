@@ -235,6 +235,7 @@ async function runChecks() {
     let presenceData = presence.body;
     if (presence.status === 404 && auth.ok) {
         const ownUser = auth.body || {};
+        const realtimeConnections = Number(activity.body?.realtimeConnections) || 0;
         const friendCheck = await probe(
             'Presencia amigos',
             `${target}/api/users/friends/${encodeURIComponent(String(ownUser._id || ''))}`,
@@ -251,7 +252,7 @@ async function runChecks() {
             && (!user.lastActive || Date.parse(user.lastActive) >= presenceCutoff)
         );
         const onlineUsers = [
-            ...(isFreshOnline(ownUser) ? [ownUser] : []),
+            ...(realtimeConnections > 0 && isFreshOnline(ownUser) ? [ownUser] : []),
             ...friends.filter(isFreshOnline)
         ].filter((user, index, users) => (
             users.findIndex(candidate => String(candidate._id) === String(user._id)) === index
@@ -268,6 +269,9 @@ async function runChecks() {
         presence.status = friendCheck.ok ? 200 : friendCheck.status;
         presence.ok = friendCheck.ok;
         presence.body = presenceData;
+        presence.source = realtimeConnections > 0
+            ? 'health-realtime'
+            : 'database-presence';
         addEvent(friendCheck.ok ? 'info' : 'warning', 'Presencia obtenida mediante endpoints existentes', {
             fallbackUrl: friendCheck.url,
             onlineCount: presenceData.onlineCount
