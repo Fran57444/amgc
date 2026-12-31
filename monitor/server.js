@@ -19,6 +19,7 @@ const pollInterval = Math.max(5000, Number(process.env.MONITOR_POLL_INTERVAL_MS 
 const autoCheck = process.env.MONITOR_AUTO_CHECK === 'true';
 const renderIdleMinutes = Math.max(1, Number(process.env.RENDER_FREE_IDLE_MINUTES || 15));
 const maxEvents = Math.max(50, Number(process.env.MONITOR_MAX_EVENTS || 500));
+const presenceFreshnessMs = Math.max(60000, Number(process.env.MONITOR_PRESENCE_FRESHNESS_MS || 120000));
 const events = [];
 const clients = new Set();
 let latestCheck = null;
@@ -244,10 +245,17 @@ async function runChecks() {
             }
         );
         const friends = Array.isArray(friendCheck.body) ? friendCheck.body : [];
+        const presenceCutoff = Date.now() - presenceFreshnessMs;
+        const isFreshOnline = user => (
+            user?.isOnline === true
+            && (!user.lastActive || Date.parse(user.lastActive) >= presenceCutoff)
+        );
         const onlineUsers = [
-            ...(ownUser.isOnline === true ? [ownUser] : []),
-            ...friends.filter(friend => friend.isOnline === true)
-        ];
+            ...(isFreshOnline(ownUser) ? [ownUser] : []),
+            ...friends.filter(isFreshOnline)
+        ].filter((user, index, users) => (
+            users.findIndex(candidate => String(candidate._id) === String(user._id)) === index
+        ));
         presenceData = {
             onlineCount: onlineUsers.length,
             onlineUsers: onlineUsers.map(user => ({

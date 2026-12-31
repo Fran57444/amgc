@@ -2674,6 +2674,7 @@ app.get('/api/users', async (req, res) => {
 
 app.get('/api/users/presence-summary', async (req, res) => {
   try {
+    const presenceCutoff = new Date(Date.now() - 2 * 60 * 1000);
     const canManageUsers = Boolean(req.user.isAdmin || req.user.permissions?.includes('manage_users'));
     let users;
     if (canManageUsers) {
@@ -2685,7 +2686,11 @@ app.get('/api/users/presence-summary', async (req, res) => {
         .select('_id username isOnline lastActive')
         .lean();
     }
-    const onlineUsers = users.filter(user => user.isOnline === true);
+    const onlineUsers = users.filter(user => (
+      user.isOnline === true
+      && user.lastActive
+      && new Date(user.lastActive) >= presenceCutoff
+    ));
     res.json({
       onlineCount: onlineUsers.length,
       onlineUsers: onlineUsers.map(user => ({
