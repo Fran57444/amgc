@@ -110,6 +110,7 @@
         .status.ok { background:rgba(255,255,255,.08); color:#fff; }
         .status.bad { background:rgba(255,77,77,.14); color:#ff8585; }
         .status.warn { background:rgba(255,138,0,.15); color:#ffad4d; }
+        .status.sleeping { background:rgba(164,125,220,.14); color:#c7aef0; }
         .timer { margin-top:12px; font-size:1.35rem; font-weight:700; color:var(--green); font-variant-numeric:tabular-nums; }
         .timer::before { content:'T+ '; color:var(--orange); }
         .endpoint {
@@ -271,7 +272,13 @@
     function renderRenderState(data) {
         const render = data.latestCheck?.render;
         const status = data.renderStatus || render?.status || 'desconocido';
-        const cls = status === 'encendido' ? 'ok' : status === 'encendiendo' ? 'warn' : 'bad';
+        const cls = status === 'encendido'
+            ? 'ok'
+            : status === 'encendiendo'
+                ? 'warn'
+                : status === 'durmiendo'
+                    ? 'sleeping'
+                    : 'bad';
         document.getElementById('render-status').innerHTML = `<span class="status ${cls}">${escapeHtml(status.toUpperCase())}</span>`;
         setText('render-note', render?.note || `Se estima hibernación tras ${data.renderIdleMinutes || 15} minutos sin actividad.`);
     }

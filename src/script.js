@@ -433,6 +433,14 @@ export function initMusicPlayer() {
             updateListeningTogetherStatus();
         }
     });
+    socket.off('connect_error').on('connect_error', error => {
+        reportProgramError(`Socket.IO no pudo conectar: ${error?.message || 'error desconocido'}`, {
+            source: 'socket.connect_error',
+            url: import.meta.env.VITE_SOCKET_URL || window.location.origin,
+            status: 0
+        });
+        console.warn('No se pudo conectar con el servidor en tiempo real.', error);
+    });
     const refreshFriendsAfterForeground = () => {
         if (!accessToken || offlineOnly || !navigator.onLine) return;
         if (realtimeEnabled && !socket.connected) connectRealtime();
@@ -2879,9 +2887,9 @@ export function initMusicPlayer() {
                         : recentTrack?.isPlaying !== false && Boolean(recentTrack))
                 : Boolean(user?.isOnline && displayTrack && displayTrack.isPlaying !== false);
             const isOnline = Boolean(user) && (
-                isListening
-                || (isOwnProfile && socket.connected)
-                || user.isOnline !== false
+                isOwnProfile
+                    ? !offlineOnly && navigator.onLine
+                    : Boolean(isListening || user.isOnline !== false)
             );
             const isOfflineProfile = isOwnProfile && offlineOnly;
             const profileDevicePlayback = ownRemotePlayback || (isOwnProfile && track

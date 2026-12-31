@@ -286,11 +286,26 @@ async function runChecks() {
         socket
     };
     const checks = [page, health, activity, api, auth, presence, socket];
-    const starting = checks.some(check => (
+    const sleeping = checks.some(check => (
         check.status === 503
         && (
             check.routing === 'hibernate-wake-error'
-            || String(check.body?.status || '').toLowerCase() === 'starting'
+            || (
+                check.origin === ''
+                && check.body === ''
+                && check.durationMs >= 0
+            )
+        )
+    ));
+    const starting = checks.some(check => (
+        check.status === 503
+        && (
+            String(check.body?.status || '').toLowerCase() === 'starting'
+            || (
+                check.origin === 'Render'
+                && Boolean(check.body)
+                && !check.routing
+            )
         )
     ));
     const healthy = Boolean(health.ok || (page.ok && api.ok));
@@ -302,8 +317,10 @@ async function runChecks() {
     ));
     const onlineCount = Number(presenceData?.onlineCount);
     const hasOnlineUsers = Number.isFinite(onlineCount) && onlineCount > 0;
-    const nextStatus = starting
-        ? 'encendiendo'
+    const nextStatus = sleeping
+        ? 'durmiendo'
+        : starting
+            ? 'encendiendo'
         : healthy
             ? 'encendido'
             : unavailable
@@ -331,7 +348,9 @@ async function runChecks() {
             ? 'success'
             : nextStatus === 'encendiendo'
                 ? 'warning'
-                : 'error',
+                : nextStatus === 'durmiendo'
+                    ? 'warning'
+                    : 'error',
         `Render: ${nextStatus}`,
         summary
     );
