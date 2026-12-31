@@ -2878,7 +2878,11 @@ export function initMusicPlayer() {
                         ? !audio.paused
                         : recentTrack?.isPlaying !== false && Boolean(recentTrack))
                 : Boolean(user?.isOnline && displayTrack && displayTrack.isPlaying !== false);
-            const isOnline = Boolean(user) && (isListening || user.isOnline !== false);
+            const isOnline = Boolean(user) && (
+                isListening
+                || (isOwnProfile && socket.connected)
+                || user.isOnline !== false
+            );
             const isOfflineProfile = isOwnProfile && offlineOnly;
             const profileDevicePlayback = ownRemotePlayback || (isOwnProfile && track
                 ? { deviceId: playbackDeviceId, deviceType: playbackDeviceType }
@@ -5069,6 +5073,8 @@ export function initMusicPlayer() {
         ) return;
         const user = getStoredUser();
         if (!user) return;
+        const previousStoredUser = { ...user };
+        setStoredUser({ ...user, isOnline, lastActive: new Date().toISOString() });
         const track = getCurrentTrack();
         const payload = { userId: user._id, isOnline };
         if (
@@ -5096,6 +5102,7 @@ export function initMusicPlayer() {
                 requestPlaybackDeviceSnapshot();
             }
         } catch (e) {
+            setStoredUser(previousStoredUser);
             console.warn(e);
         }
     }
