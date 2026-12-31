@@ -16,7 +16,7 @@ let currentAuthToken = authToken;
 let tokenRefreshPromise = null;
 const port = Number(process.env.PORT || process.env.MONITOR_PORT || 3001);
 const pollInterval = Math.max(5000, Number(process.env.MONITOR_POLL_INTERVAL_MS || 15000));
-const autoCheck = process.env.MONITOR_AUTO_CHECK === 'true';
+const autoCheck = process.env.MONITOR_AUTO_CHECK !== 'false';
 const renderIdleMinutes = Math.max(1, Number(process.env.RENDER_FREE_IDLE_MINUTES || 15));
 const maxEvents = Math.max(50, Number(process.env.MONITOR_MAX_EVENTS || 500));
 const presenceFreshnessMs = Math.max(60000, Number(process.env.MONITOR_PRESENCE_FRESHNESS_MS || 120000));
@@ -77,7 +77,7 @@ async function probe(name, url, options = {}) {
         const durationMs = Math.round(performance.now() - startedAt);
         let body = '';
         try {
-            body = (await response.text()).slice(0, 500);
+            body = await response.text();
         } catch {
             body = '';
         }
@@ -103,7 +103,7 @@ async function probe(name, url, options = {}) {
             durationMs,
             routing,
             origin,
-            body: parsed || body,
+            body: parsed || body.slice(0, 500),
             checkedAt: new Date().toISOString()
         };
         if (ok) {
@@ -233,9 +233,44 @@ async function runChecks() {
             : undefined
     });
     let presenceData = presence.body;
+    const ownUser = typeof auth.body === 'string'
+        ? (() => {
+            try {
+                return JSON.parse(auth.body);
+            } catch {
+                return {};
+            }
+        })()
+        : auth.body || {};
+    const realtimeConnections = Number(activity.body?.realtimeConnections) || 0;
+    if (
+        presence.ok
+        && realtimeConnections > 0
+        && ownUser._id
+        && Array.isArray(presenceData?.onlineUsers)
+        && !presenceData.onlineUsers.some(user => String(user._id) === String(ownUser._id))
+    ) {
+        presenceData = {
+            ...presenceData,
+            onlineCount: (presenceData.onlineCount || 0) + 1,
+            onlineUsers: [
+                ...presenceData.onlineUsers,
+                {
+                    _id: ownUser._id,
+                    username: ownUser.username,
+                    lastActive: ownUser.lastActive
+                }
+            ]
+        };
+        presence.source = 'active-realtime-socket';
+        presence.body = presenceData;
+        addEvent('info', 'Usuario asociado al socket marcado como conectado', {
+            userId: ownUser._id,
+            username: ownUser.username,
+            realtimeConnections
+        });
+    }
     if (presence.status === 404 && auth.ok) {
-        const ownUser = auth.body || {};
-        const realtimeConnections = Number(activity.body?.realtimeConnections) || 0;
         const friendCheck = await probe(
             'Presencia amigos',
             `${target}/api/users/friends/${encodeURIComponent(String(ownUser._id || ''))}`,
