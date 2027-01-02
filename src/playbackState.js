@@ -64,15 +64,10 @@ export function shouldPreferPersistedPlayback(cachedPlayback, persistedPlayback)
   if (!persistedPlayback?.songId) return false;
   if (!cachedPlayback?.songId) return true;
 
-  const cachedDeviceId = String(cachedPlayback.deviceId || '');
-  const persistedDeviceId = String(persistedPlayback.deviceId || '');
-  const devicesDiffer = Boolean(
-    cachedDeviceId
-    && persistedDeviceId
-    && cachedDeviceId !== persistedDeviceId
-  );
-  if (devicesDiffer) {
-    return persistedPlayback.transferPending === true;
+  const persistedRevision = Number(persistedPlayback.playbackRevision) || 0;
+  const cachedRevision = Number(cachedPlayback.playbackRevision) || 0;
+  if (persistedRevision !== cachedRevision) {
+    return persistedRevision > cachedRevision;
   }
 
   if (
@@ -97,8 +92,11 @@ export function shouldPreferPersistedPlayback(cachedPlayback, persistedPlayback)
   ) {
     return true;
   }
-  return Number(persistedPlayback.sourceUpdatedAt || 0)
-    > Number(cachedPlayback.sourceUpdatedAt || 0);
+  const persistedUpdatedAt = Number(persistedPlayback.sourceUpdatedAt)
+    || Date.parse(persistedPlayback.updatedAt || '') || 0;
+  const cachedUpdatedAt = Number(cachedPlayback.sourceUpdatedAt)
+    || Date.parse(cachedPlayback.updatedAt || '') || 0;
+  return persistedUpdatedAt >= cachedUpdatedAt;
 }
 
 export function isPlaybackTransferConfirmed(

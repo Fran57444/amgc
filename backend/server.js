@@ -224,6 +224,8 @@ const userSchema = new mongoose.Schema({
     deviceId: String,
     deviceType: String,
     sourceUpdatedAt: Number,
+    playbackRevision: Number,
+    clientSequence: Number,
     lastHeardAt: Date,
     updatedAt: Date
   },
@@ -1511,6 +1513,13 @@ const accountQueueMutationPromisesByUser = new Map();
 const accountQueueAddRequestPromisesById = new Map();
 const listenTogetherQueueSessions = new Map();
 const listenTogetherQueueSessionByUser = new Map();
+
+function getNextPlaybackRevision(userId, playback) {
+  const current = playbackStateByUser.get(String(userId));
+  const persistedRevision = Number(playback?.playbackRevision) || 0;
+  const cachedRevision = Number(current?.playbackRevision) || 0;
+  return Math.max(persistedRevision, cachedRevision) + 1;
+}
 
 function setPlaybackTransferLock(userId, transferId) {
   playbackTransferInProgressByUser.set(userId, transferId);
@@ -2878,22 +2887,42 @@ app.post('/api/users/status', async (req, res) => {
         && typeof currentPlayback.transferId === 'string'
         && currentPlayback.transferId === lastPlayed.transferId;
       const incomingUpdatedAt = Date.parse(lastPlayed.updatedAt || '');
+      const incomingClientSequence = Number.isSafeInteger(Number(lastPlayed.clientSequence))
+        ? Number(lastPlayed.clientSequence)
+        : 0;
+      const currentClientSequence = Number.isSafeInteger(Number(currentPlayback?.clientSequence))
+        ? Number(currentPlayback.clientSequence)
+        : 0;
+      const sameOwner = Boolean(
+        currentPlayback?.deviceId
+        && incomingDeviceId === currentPlayback.deviceId
+      );
+      const staleClientSequence = sameOwner
+        && incomingClientSequence > 0
+        && currentClientSequence > 0
+        && incomingClientSequence < currentClientSequence;
+      const nonOwnerUpdate = Boolean(
+        currentPlayback?.deviceId
+        && incomingDeviceId
+        && incomingDeviceId !== currentPlayback.deviceId
+        && currentPlayback.transferPending !== true
+      );
       const staleOwnerUpdate = Boolean(
         currentPlayback?.sourceUpdatedAt
-        && incomingDeviceId === currentPlayback.deviceId
         && Number.isFinite(incomingUpdatedAt)
         && incomingUpdatedAt < currentPlayback.sourceUpdatedAt
       );
       const shouldAcceptPlaybackUpdate = currentPlayback?.transferPending === true
         ? transferAllowsIncoming
         : (
+          sameOwner
+          && !staleOwnerUpdate
+          && !staleClientSequence
+        ) || (
           !currentPlayback?.deviceId
-          || incomingDeviceId === currentPlayback?.deviceId
-          || (
-            playbackTransferTargetByUser.get(userKey)?.deviceId === incomingDeviceId
-            && playbackTransferTargetByUser.get(userKey)?.transferId === lastPlayed.transferId
-          )
-        ) && !(staleOwnerUpdate && !transferAllowsIncoming);
+          && incomingDeviceId
+          && !nonOwnerUpdate
+        );
       if (shouldAcceptPlaybackUpdate) {
         const registeredSocket = [...(realtimeIo?.sockets?.sockets?.values() || [])].find(activeSocket => (
           activeSocket.data.userId === userKey
@@ -2940,6 +2969,8 @@ app.post('/api/users/status', async (req, res) => {
           : '#ffffff';
         updateData.lastPlayed = {
           ...lastPlayed,
+          playbackRevision: getNextPlaybackRevision(userKey, previousUser?.lastPlayed),
+          clientSequence: incomingClientSequence,
           queueTitle: typeof lastPlayed.queueTitle === 'string'
             ? lastPlayed.queueTitle.slice(0, 100)
             : 'GENERAL',
@@ -3041,13 +3072,24 @@ app.post('/api/users/status', async (req, res) => {
             {
               $or: [
                 { 'lastPlayed.deviceId': incomingDeviceId },
-                { 'lastPlayed.deviceId': { $exists: false } }
+                { 'lastPlayed.deviceId': { $exists: false } },
+                {
+                  'lastPlayed.sourceUpdatedAt': {
+                    $lt: updateData.lastPlayed.sourceUpdatedAt
+                  }
+                }
               ]
             },
             {
               $or: [
                 { 'lastPlayed.sourceUpdatedAt': { $exists: false } },
                 { 'lastPlayed.sourceUpdatedAt': { $lte: updateData.lastPlayed.sourceUpdatedAt } }
+              ]
+            },
+            {
+              $or: [
+                { 'lastPlayed.playbackRevision': { $exists: false } },
+                { 'lastPlayed.playbackRevision': { $lt: updateData.lastPlayed.playbackRevision } }
               ]
             }
           ]
@@ -3137,7 +3179,10 @@ app.post('/api/users/status', async (req, res) => {
         });
       }
     }
-    res.json({ success: true });
+    const authoritativePlayback = playbackStateByUser.get(String(userId))
+      || previousUser?.lastPlayed
+      || null;
+    res.json({ success: true, playback: authoritativePlayback });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -3829,6 +3874,7 @@ app.get('/api/spotify/liked-tracks', async (req, res) => {
           coverUrl: track.album?.images?.[0]?.url || '',
           album: track.album?.name || '',
           externalUrl: track.external_urls?.spotify || '',
+          duration: Math.max(0, Math.round((Number(track.duration_ms) || 0) / 1000)),
           isInProgram: hasSongMatch(programCandidates, track.name, artist, primaryArtist),
           isSuggested: suggestedTrackIds.has(track.id)
             || hasSongMatch(suggestionCandidates, track.name, artist, primaryArtist)
@@ -6114,6 +6160,7 @@ if (isMainModule) {
       const failedAt = Date.now();
       const failedPlayback = {
         ...currentPlayback,
+        playbackRevision: getNextPlaybackRevision(authenticatedUserId, currentPlayback),
         isPlaying: currentPlayback.resumeSourceOnTransferFailure === true,
         resumeAfterTransfer: false,
         resumeSourceOnTransferFailure: false,
@@ -7006,6 +7053,7 @@ if (isMainModule) {
       const failedAt = Date.now();
       const failedPlayback = {
         ...currentPlayback,
+        playbackRevision: getNextPlaybackRevision(authenticatedUserId, currentPlayback),
         isPlaying: pendingTransfer && currentPlayback.resumeSourceOnTransferFailure === true,
         resumeAfterTransfer: false,
         resumeSourceOnTransferFailure: false,
@@ -7188,6 +7236,7 @@ if (isMainModule) {
           const failedAt = Date.now();
           const failedPlayback = {
             ...currentPlayback,
+            playbackRevision: getNextPlaybackRevision(authenticatedUserId, currentPlayback),
             isPlaying: currentPlayback.resumeSourceOnTransferFailure === true,
             resumeAfterTransfer: false,
             resumeSourceOnTransferFailure: false,
@@ -7239,6 +7288,7 @@ if (isMainModule) {
           const transferredAt = Date.now();
           const transferredPlayback = {
             ...currentPlayback,
+            playbackRevision: getNextPlaybackRevision(authenticatedUserId, currentPlayback),
             deviceId: normalizedTargetDeviceId,
             deviceType: targetSocket.data.playbackDeviceType,
             deviceName: normalizePlaybackDeviceName(targetSocket.data.playbackDeviceName),
@@ -7351,6 +7401,7 @@ if (isMainModule) {
         setPlaybackTransferLock(authenticatedUserId, transferLockId);
         const transferIntent = {
           ...pausedPlayback,
+          playbackRevision: getNextPlaybackRevision(authenticatedUserId, pausedPlayback),
           cover: normalizeSharedPlaybackCover(pausedPlayback.cover),
           isPlaying: false,
           resumeAfterTransfer: shouldResumeAfterTransfer,
@@ -8095,7 +8146,12 @@ if (isMainModule) {
       const sourceDeviceId = socket.data.playbackDeviceId;
       if (!sourceDeviceId || playback.deviceId !== sourceDeviceId) return;
       try {
-        const currentPlayback = playbackStateByUser.get(normalizedId);
+        let currentPlayback = playbackStateByUser.get(normalizedId);
+        const persistedPlayback = (await User.findById(normalizedId).select('lastPlayed').lean())?.lastPlayed;
+        if (shouldPreferPersistedPlayback(currentPlayback, persistedPlayback)) {
+          currentPlayback = persistedPlayback;
+          playbackStateByUser.set(normalizedId, persistedPlayback);
+        }
         const transferTarget = playbackTransferTargetByUser.get(normalizedId);
         const isAuthorizedTransferUpdate = currentPlayback?.transferPending === true
           && currentPlayback.transferTargetDeviceId === sourceDeviceId
@@ -8103,6 +8159,20 @@ if (isMainModule) {
           && transferTarget?.deviceId === sourceDeviceId
           && transferTarget.transferId === playback.transferId;
         const incomingSourceUpdatedAt = Date.parse(playback.updatedAt || '') || Date.now();
+        const incomingClientSequence = Number.isSafeInteger(Number(playback.clientSequence))
+          ? Number(playback.clientSequence)
+          : 0;
+        const currentClientSequence = Number.isSafeInteger(Number(currentPlayback?.clientSequence))
+          ? Number(currentPlayback.clientSequence)
+          : 0;
+        const sameOwner = Boolean(
+          currentPlayback?.deviceId
+          && currentPlayback.deviceId === sourceDeviceId
+        );
+        const staleClientSequence = sameOwner
+          && incomingClientSequence > 0
+          && currentClientSequence > 0
+          && incomingClientSequence < currentClientSequence;
         const sameSong = String(currentPlayback?.songId || '') === String(playback.songId || '');
         const lastHeardAt = playback.isPlaying === false
           ? playback.lastHeardAt
@@ -8112,8 +8182,7 @@ if (isMainModule) {
             ? currentPlayback?.lastHeardAt
             : undefined;
         const staleOwnerUpdate = !isAuthorizedTransferUpdate
-          && currentPlayback?.deviceId === sourceDeviceId
-          && Number(currentPlayback.sourceUpdatedAt) > incomingSourceUpdatedAt;
+          && Number(currentPlayback?.sourceUpdatedAt) > incomingSourceUpdatedAt;
         if (
           (currentPlayback?.transferPending === true && !isAuthorizedTransferUpdate)
           || (
@@ -8122,6 +8191,7 @@ if (isMainModule) {
             && !isAuthorizedTransferUpdate
           )
           || staleOwnerUpdate
+          || staleClientSequence
         ) {
           socket.emit('playbackOwnerChanged', {
             userId: normalizedId,
@@ -8146,6 +8216,8 @@ if (isMainModule) {
             : '');
         let sharedPlayback = {
           ...playback,
+          playbackRevision: getNextPlaybackRevision(normalizedId, currentPlayback),
+          clientSequence: incomingClientSequence,
           followingUserId,
           deviceId: sourceDeviceId,
           deviceType: socket.data.playbackDeviceType,
@@ -8220,13 +8292,24 @@ if (isMainModule) {
                 {
                   $or: [
                     { 'lastPlayed.deviceId': sourceDeviceId },
-                    { 'lastPlayed.deviceId': { $exists: false } }
+                    { 'lastPlayed.deviceId': { $exists: false } },
+                    {
+                      'lastPlayed.sourceUpdatedAt': {
+                        $lt: sharedPlayback.sourceUpdatedAt
+                      }
+                    }
                   ]
                 },
                 {
                   $or: [
                     { 'lastPlayed.sourceUpdatedAt': { $exists: false } },
                     { 'lastPlayed.sourceUpdatedAt': { $lte: sharedPlayback.sourceUpdatedAt } }
+                  ]
+                },
+                {
+                  $or: [
+                    { 'lastPlayed.playbackRevision': { $exists: false } },
+                    { 'lastPlayed.playbackRevision': { $lt: sharedPlayback.playbackRevision } }
                   ]
                 }
               ]
@@ -8297,6 +8380,7 @@ if (isMainModule) {
             const pausedAt = Date.now();
             const pausedPlayback = {
               ...playback,
+              playbackRevision: getNextPlaybackRevision(normalizedId, playback),
               currentTime,
               isPlaying: false,
               resumeAfterTransfer: true,

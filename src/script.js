@@ -47,7 +47,6 @@ import {
     isStaleDeferredPlaybackOwnerUpdate,
     normalizePendingPlaybackTakeover,
     resolvePlaybackTransferQueue,
-    shouldApplyRemotePlaybackUpdate,
     shouldRestartCurrentOnPrevious,
     shouldRetryPendingPlaybackTakeover
 } from './playbackState.js';
@@ -89,6 +88,7 @@ export function initMusicPlayer() {
     const desktopUpdates = window.amgcDesktop;
     const accessTokenStorageKey = 'amgc-access-token';
     const playbackDeviceStorageKey = 'amgc-playback-device-id';
+    const playbackClientSequenceStorageKey = 'amgc-playback-client-sequence';
     let playbackDeviceId = localStorage.getItem(playbackDeviceStorageKey);
     if (!playbackDeviceId) {
         playbackDeviceId = window.crypto && typeof window.crypto.randomUUID === 'function'
@@ -96,7 +96,14 @@ export function initMusicPlayer() {
             : `desktop-${Date.now()}-${Math.random().toString(36).slice(2)}`;
         localStorage.setItem(playbackDeviceStorageKey, playbackDeviceId);
     }
-    const playbackDeviceType = 'desktop';
+    const playbackDeviceType = (
+        window.Capacitor?.isNativePlatform?.()
+        || /android|iphone|ipad|ipod/i.test(navigator.userAgent)
+    ) ? 'mobile' : 'desktop';
+    let playbackClientSequence = Number.parseInt(
+        localStorage.getItem(playbackClientSequenceStorageKey) || '0',
+        10
+    ) || 0;
     let playbackDeviceNamePromise = null;
     const getDesktopDeviceNameForRegistration = () => {
         if (typeof desktopGetDeviceName !== 'function') return Promise.resolve('');
@@ -1398,8 +1405,6 @@ export function initMusicPlayer() {
     let playbackActivityUserId = null;
     let isRestoringInitialPlayback = false;
     let suppressStartupPlaybackUpdates = false;
-    let localPlaybackActionAt = 0;
-    let localPlaybackActionTrackId = '';
     let currentTrackSource = 'regular';
     let audioSourceLoadToken = 0;
     let handledEndedAudioLoadToken = -1;
@@ -1447,33 +1452,6 @@ export function initMusicPlayer() {
             return playlist.find(track => String(track._id) === String(currentTrackId)) || null;
         }
         return playlist[currentTrackIndex] || null;
-    }
-
-    function markLocalPlaybackAction(track = getCurrentTrack()) {
-        localPlaybackActionAt = Date.now();
-        localPlaybackActionTrackId = getTrackStorageId(track);
-    }
-
-    function hasLocalPlaybackPriority(playback, pendingTakeover = false) {
-        const localTrackId = localPlaybackActionTrackId
-            || getTrackStorageId(getCurrentTrack());
-        const remoteTrackId = String(playback?.songId || '');
-        const localPlaybackActive = Boolean(
-            localTrackId
-            && (
-                !remoteTrackId
-                || localTrackId !== remoteTrackId
-                || !audio.paused
-                || localPlaybackActionAt > 0
-            )
-        );
-        return shouldApplyRemotePlaybackUpdate({
-            playback,
-            localActionAt: localPlaybackActionAt,
-            localPlaybackActive,
-            explicitTransfer: Boolean(playback?.transferId),
-            pendingTakeover
-        });
     }
 
     function getLyricsTrack() {
@@ -4083,6 +4061,14 @@ export function initMusicPlayer() {
     function handleOwnPlaybackUpdate({ userId, playback } = {}) {
         const ownUserId = String(getStoredUser()?._id || '');
         if (!ownUserId || String(userId || '') !== ownUserId || !playback) return;
+        if (Number.isSafeInteger(Number(playback.clientSequence))) {
+            playbackClientSequence = Math.max(playbackClientSequence, Number(playback.clientSequence));
+            try {
+                localStorage.setItem(playbackClientSequenceStorageKey, String(playbackClientSequence));
+            } catch {
+                // The server remains authoritative even if localStorage is unavailable.
+            }
+        }
         if (
             isActivatingPlaybackTransfer
             && playback.transferId === activePlaybackTransferId
@@ -4150,10 +4136,6 @@ export function initMusicPlayer() {
             if (hadRemotePlayback && isProfileMode && String(profileUser?._id || '') === ownUserId) {
                 renderProfile();
             }
-            return;
-        }
-        if (!hasLocalPlaybackPriority(playback, Boolean(pendingPlaybackSongId))) {
-            console.debug('Se ignoró actividad remota antigua por tener prioridad la reproducción local.');
             return;
         }
         const previousPlayback = sharedDevicePlayback;
@@ -4279,6 +4261,12 @@ export function initMusicPlayer() {
     function createCurrentPlaybackSnapshot(isPlaying = !audio.paused) {
         const track = getCurrentTrack();
         if (!track) return null;
+        playbackClientSequence += 1;
+        try {
+            localStorage.setItem(playbackClientSequenceStorageKey, String(playbackClientSequence));
+        } catch (error) {
+            console.warn('No se pudo guardar la secuencia local de reproducción.', error);
+        }
         return {
             songId: track._id,
             songName: track.name,
@@ -4306,6 +4294,7 @@ export function initMusicPlayer() {
             followingUserId: listeningTogetherUserId || '',
             deviceId: playbackDeviceId,
             deviceType: playbackDeviceType,
+            clientSequence: playbackClientSequence,
             transferId: activePlaybackTransferUserId === String(getStoredUser()?._id || '')
                 ? activePlaybackTransferId || undefined
                 : undefined,
@@ -4428,10 +4417,14 @@ export function initMusicPlayer() {
     }
 
     function openFriendProfile(friendId) {
+        const current = getStoredUser();
+        if (current?._id && String(current._id) === String(friendId)) {
+            openProfile();
+            return;
+        }
         const friend = currentFriends.find(item => String(item._id) === String(friendId))
             || selectedProfileUser?.friends?.find(item => String(item._id) === String(friendId));
         if (!friend) {
-            const current = getStoredUser();
             if (!friendId || (current?._id && String(current._id) === String(friendId))) {
                 openProfile();
                 return;
@@ -4459,9 +4452,19 @@ export function initMusicPlayer() {
     }
 
     function renderProfileFriendsSection(friends = currentFriends, canRemoveFriends = !selectedProfileUser) {
+        const current = getStoredUser();
+        const visibleFriends = friends.map(friend => (
+            current?._id && String(friend._id) === String(current._id)
+                ? {
+                    ...friend,
+                    isOnline: Boolean(current.isOnline),
+                    lastActive: current.lastActive || friend.lastActive
+                }
+                : friend
+        ));
         if (profileFriends) {
-            profileFriends.innerHTML = friends.length
-                ? friends.map(friend => `
+            profileFriends.innerHTML = visibleFriends.length
+                ? visibleFriends.map(friend => `
                     <li data-friend-id="${escapeHtml(friend._id)}" data-friend-name="${escapeHtml(friend.username)}" class="profile-friend-mini-item">
                         <img class="profile-friend-mini-avatar" src="${escapeHtml(friend.profilePhoto || '/img/perrocorasongif.gif')}" alt="" loading="lazy" />
                         <span class="friend-status-dot ${friend.isOnline ? 'online' : ''}"></span>
@@ -4482,11 +4485,11 @@ export function initMusicPlayer() {
             });
         }
         if (!profileFriendsGrid) return;
-        if (!friends.length) {
+        if (!visibleFriends.length) {
             profileFriendsGrid.innerHTML = '<p class="profile-friends-empty">Todavía no hay amigos. Usá el botón "+" para agregar uno.</p>';
             return;
         }
-        profileFriendsGrid.innerHTML = friends.map(friend => `
+        profileFriendsGrid.innerHTML = visibleFriends.map(friend => `
             <div class="profile-friend-card" data-friend-id="${escapeHtml(friend._id)}" data-friend-name="${escapeHtml(friend.username)}">
                 <div class="profile-friend-avatar">
                     <img src="${escapeHtml(friend.profilePhoto || '/img/perrocorasongif.gif')}" alt="" loading="lazy" />
@@ -5105,6 +5108,10 @@ export function initMusicPlayer() {
                 body: JSON.stringify(payload)
             });
             if (!response.ok) throw new Error(`No se pudo actualizar la actividad (${response.status}).`);
+            const result = await response.json();
+            if (result?.playback?.songId && socket.connected) {
+                handleOwnPlaybackUpdate({ userId: user._id, playback: result.playback });
+            }
             if (payload.lastPlayed?.countListeningDelta === false) suppressNextListeningDelta = false;
             if (payload.lastPlayed && !playbackOwnerConfirmed && socket.connected) {
                 requestPlaybackDeviceSnapshot();
@@ -5119,17 +5126,6 @@ export function initMusicPlayer() {
         stopRealtime();
         const user = getStoredUser();
         if (user?._id) {
-            try {
-                const cachedPlayback = JSON.parse(
-                    localStorage.getItem(`amgc-last-playback-${user._id}`) || 'null'
-                );
-                if (cachedPlayback?.songId) {
-                    markLocalPlaybackAction();
-                    localPlaybackActionTrackId = String(cachedPlayback.songId);
-                }
-            } catch {
-                // A missing or invalid cached playback must not block realtime startup.
-            }
             connectRealtime();
         }
         const handleFriendPlayback = ({ userId, playback } = {}) => {
@@ -10526,7 +10522,6 @@ export function initMusicPlayer() {
     async function requestAccountQueuePlay(track, position) {
         const songId = String(track?._id || track?.id || '');
         if (!songId) return false;
-        markLocalPlaybackAction(track);
         if (getRemotePlaybackSession()) {
             return requestRemotePlaybackControl('playTrack', { songId });
         }
@@ -14538,7 +14533,6 @@ export function initMusicPlayer() {
             pauseForRemotePlayback();
             return;
         }
-        markLocalPlaybackAction();
         sharedDevicePlayback = null;
         syncLyricsPlaybackFrame();
         if (sharedPlaybackClockTimer) clearInterval(sharedPlaybackClockTimer);
@@ -14588,7 +14582,6 @@ export function initMusicPlayer() {
             updatePlaybackControlLock();
             return;
         }
-        markLocalPlaybackAction();
         syncLyricsPlaybackFrame();
         desktopSetTaskbarPlaybackState?.(false);
         if (!playbackNavigationSideEffectsPending) updateDiscordPresence();
@@ -15117,7 +15110,6 @@ export function initMusicPlayer() {
         forceLocal = false,
         { syncQueue = true, refreshQueue = true, deferTrackViews = false } = {}
     ) {
-        markLocalPlaybackAction(playlist[index]);
         if (syncQueue) pendingPlaybackNavigationSnapshot = null;
         if (shouldPlay && getRemotePlaybackSession() && !forceLocal) {
             const remoteTrack = playlist[index];
@@ -16018,7 +16010,6 @@ export function initMusicPlayer() {
             void requestRemotePlaybackControl('shuffle');
             return;
         }
-        markLocalPlaybackAction();
         const sourceQueue = queueName === 'GENERAL' && !activePlaylistId
             ? playlist
             : activeQueueTracks;
@@ -16059,7 +16050,6 @@ export function initMusicPlayer() {
             showToast('No se puede cambiar la repetición mientras sigues otra reproducción.', true);
             return;
         }
-        markLocalPlaybackAction();
         isRepeatOne = !isRepeatOne;
         audio.loop = isRepeatOne;
         btnRepeatOne.classList.toggle('active', isRepeatOne);
@@ -16278,7 +16268,6 @@ export function initMusicPlayer() {
         const clickX = e.offsetX;
         const duration = audio.duration;
         if (duration) {
-            markLocalPlaybackAction();
             audio.currentTime = (clickX / width) * duration;
         }
     });
@@ -16322,7 +16311,6 @@ export function initMusicPlayer() {
 
     audio.addEventListener('seeked', () => {
         if (!isCurrentAudioSource(getCurrentTrack()) || playbackNavigationSideEffectsPending) return;
-        markLocalPlaybackAction();
         updateDiscordPresence();
         persistPlaybackPosition(true);
         broadcastPlaybackState(true);

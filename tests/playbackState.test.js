@@ -5,7 +5,7 @@ import {
   shouldPreferPersistedPlayback
 } from '../src/playbackState.js';
 
-test('keeps the cached owner when persisted playback belongs to another device', () => {
+test('uses newer persisted playback from another device', () => {
   const cached = {
     songId: 'pc-song',
     deviceId: 'pc',
@@ -17,7 +17,21 @@ test('keeps the cached owner when persisted playback belongs to another device',
     sourceUpdatedAt: 200
   };
 
-  assert.equal(shouldPreferPersistedPlayback(cached, persisted), false);
+  assert.equal(shouldPreferPersistedPlayback(cached, persisted), true);
+});
+
+test('prefers persisted playback by server revision before timestamps', () => {
+  assert.equal(shouldPreferPersistedPlayback({
+    songId: 'pc-song',
+    deviceId: 'pc',
+    playbackRevision: 10,
+    sourceUpdatedAt: 999
+  }, {
+    songId: 'phone-song',
+    deviceId: 'phone',
+    playbackRevision: 11,
+    sourceUpdatedAt: 1
+  }), true);
 });
 
 test('uses persisted playback when it is a pending transfer to the cached device', () => {
